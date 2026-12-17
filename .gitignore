@@ -29,3 +29,7 @@
 !/mobile/assets/icon.png
 /tests/*
 !/tests/test_*.py
+!/Dex-Setup.exe
+!/kurulum/
+/kurulum/*
+!/kurulum/dex.[0-9][0-9][0-9]

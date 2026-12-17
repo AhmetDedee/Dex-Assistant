@@ -4,9 +4,11 @@ Windows için Türkçe sesli masaüstü asistanı. Uygulama açar, kod üretir, 
 
 ## İlk kurulum
 
-1. Windows 11 x64 bilgisayarında GitHub’daki **Releases** bölümünden **Dex-Setup.exe** dosyasını indir. Python kurman gerekmez.
-2. Türkçe ses paketini seçili bırak ve **Kur ve başlat** düğmesine bas. İndirme birkaç dakika sürebilir.
-3. [Google AI Studio](https://aistudio.google.com/apikey) üzerinden kendi Gemini API anahtarını oluştur. Dex’in ilk ekranına yapıştır ve **Kaydet ve başlat** düğmesine bas. Windows mikrofon iznini aç ve “Merhaba” diyerek dene.
+1. Windows 11 x64 bilgisayarında **Code → Download ZIP** ile projeyi indir. ZIP dosyasına sağ tıkla ve **Tümünü ayıkla** seçeneğini kullan.
+2. Çıkardığın klasörde **Dex-Setup.exe** dosyasına çift tıkla ve **Kur ve başlat** düğmesine bas. Setup aynı klasördeki **kurulum** verilerini kullanır. Python veya terminal gerekmez.
+3. [Google AI Studio](https://aistudio.google.com/apikey) üzerinden kendi Gemini API anahtarını oluştur. Dex’e yapıştırıp **Kaydet ve başlat** düğmesine bas.
+
+Tam kurulum varsayılan olarak tüm bileşenleri seçer. İlk kurulumda internet, WinGet ve birkaç GB boş alan gerekir. Windows uygulama kurulumu ve mikrofon için izin isteyebilir. Android uygulamasını daha sonra bilgisayarda F8 ile açılan panelden indirebilirsin.
 
 Anahtarın yoksa **Anahtarsız yerel mod** seçeneğini kullan. Ayarlar’dan anahtarını değiştirebilirsin. Gemini erişimi model kullanılabilirliğine ve kotana bağlıdır. Kullanım ücretli olabilir.
 
@@ -15,7 +17,7 @@ Anahtarın yoksa **Anahtarsız yerel mod** seçeneğini kullan. Ayarlar’dan an
 | Kurulum seçeneği | Ne işe yarar? |
 | --- | --- |
 | Türkçe ses | Vosk ve Piper ile yerel dinleme ve konuşma sağlar. |
-| Yerel sohbet | Ollama ve Qwen 3 1.7B indirir. İnternetsiz serbest sohbet ve kod üretimi için seç. Birkaç GB boş alan ayır. |
+| Yerel sohbet | Ollama ve Qwen 3 1.7B indirir. İnternetsiz serbest sohbet ve kod üretimi sağlar. Birkaç GB boş alan ayır. |
 | Telefon kumandası | Tailscale kurar. Eşleştirme adımları aşağıda. |
 | Ekran metni tanıma | Tesseract ile ekrandaki yazıları bulmaya yardımcı olur. |
 
@@ -26,7 +28,7 @@ Ek uygulamalar WinGet kullanır ve Windows izin isteyebilir. İndirme başarıs�
 - F6 ile yerel moda geç. Güncel hava ve vakit verileri internet gerektirir. Otomatik konum için Windows konum izni ver. IP tabanlı konum yaklaşık olabilir.
 - Bir metin alanına çift tırnak içinde kod isteğini yaz ve kapanış tırnağının ardından Ctrl + virgül tuşlarına bas. İşlem bitene kadar odağı değiştirme. Kodu çalıştırmadan incele.
 - YouTube kanal istatistikleri için Ayarlar’a YouTube Data API anahtarı ve kanal kullanıcı adını ekle. Açmak istediğin uygulamalar bilgisayarında kurulu olmalı.
-- Telefonda ve bilgisayarda Tailscale’e aynı hesapla bağlan. PC’de F8 ile telefon erişimini aç, Tailscale ve süreyi seç. Android’e aynı sürümün **Dex.apk** dosyasını yükle. Bilgisayarın Tailscale adresini ve Dex’in gösterdiği 8 haneli kodu gir. Kodu ve QR görüntülerini paylaşma. F8 ile erişimi kesebilirsin.
+- Telefonda ve bilgisayarda Tailscale’e aynı hesapla bağlan. PC’de F8 ile telefon erişimini aç, Tailscale ve süreyi seç. F8 panelinde **Android uygulamasını indir** seçeneğine bas. QR kodunu telefonla taratıp **Dex.apk** dosyasını kur. Bilgisayarın Tailscale adresini ve Dex’in gösterdiği 8 haneli kodu gir. Kodu ve QR görüntülerini paylaşma. F8 ile erişimi kesebilirsin.
 - Kumanda için PC açık ve Dex çalışıyor olmalı. Uzak Masaüstü ve uyandırma ayrıca uyumlu donanım, ağ veya Windows yapılandırması gerektirir. Kurulum Windows kilidini açmaz.
 
 ## Gizlilik ve kaldırma
@@ -48,6 +50,6 @@ py -3.12 -m venv venv
 .\venv\Scripts\python main.py
 ~~~
 
-Aynı sanal ortamda pytest kurup **python -m pytest tests -q** çalıştır. **python build_public.py --source** kaynak arşivi oluşturur. Tam paket için .NET Framework 4.x C# derleyicisi ve build/android-tools altında jdk/jdk-17…/bin, sdk/android-35/android.jar ve tools/android-15 (Android build-tools) gerekir. **python build_public.py** çıktıları Yayin klasörüne yazar. Android güncellemeleri için mobile/.signing anahtarlarını özel olarak yedekle.
+Aynı sanal ortamda pytest kurup **python -m pytest tests -q** çalıştır. **python build_public.py --source** kaynak arşivi oluşturur. Tam paket için .NET Framework 4.x C# derleyicisi ve build/android-tools altında jdk/jdk-17…/bin, sdk/android-35/android.jar ve tools/android-15 (Android build-tools) gerekir. **python build_public.py** proje kökünde Dex-Setup.exe ve kurulum parçalarını üretir. Yeni sürümde bunları birlikte güncelle. Yayin klasöründeki bağımsız Dex-Setup.exe tek başına dağıtılabilir. Android güncellemeleri için mobile/.signing anahtarlarını özel olarak yedekle.
 
 Ses modelleri [Vosk](https://alphacephei.com/vosk/models) ve [Piper Türkçe DFKI](https://huggingface.co/rhasspy/piper-voices/blob/main/tr/tr_TR/dfki/medium/MODEL_CARD) kaynaklarından indirilir. Modellerin ve paketlerin lisans koşullarını incele.

@@ -1,5 +1,6 @@
 """Build only from explicitly selected source files."""
 from pathlib import Path
+import hashlib
 import os
 import shutil
 import subprocess
@@ -22,7 +23,24 @@ with zipfile.ZipFile(out / "Dex-Source.zip", "w", zipfile.ZIP_DEFLATED) as archi
         (src/p).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT/p, src/p)
         archive.write(src/p, p.as_posix())
+def package_download():
+    with zipfile.ZipFile(out / "Dex-GitHub.zip", "w", zipfile.ZIP_STORED) as archive:
+        for p in files:
+            archive.write(ROOT / p, p.as_posix())
+        archive.write(ROOT / "Dex-Setup.exe", "Dex-Setup.exe")
+        for part in sorted((ROOT / "kurulum").glob("dex.[0-9][0-9][0-9]")):
+            archive.write(part, part.relative_to(ROOT).as_posix())
+    with (out / "SHA256SUMS.txt").open("w", encoding="ascii") as sums:
+        for name in ("Dex-Setup.exe", "Dex.apk", "Dex-Source.zip", "Dex-GitHub.zip"):
+            if (out / name).is_file():
+                with (out / name).open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                sums.write(f"{digest}  {name}\n")
+
+
 if "--source" in sys.argv:
+    if (ROOT / "Dex-Setup.exe").exists():
+        package_download()
     sys.exit()
 def run(*args):
     subprocess.run(args, cwd=src, check=True)
@@ -42,6 +60,24 @@ with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=4) as z:
         if p.is_file():
             z.write(p, p.relative_to(app).as_posix())
 compiler = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-run(compiler,"/nologo","/target:winexe","/platform:x64","/codepage:65001",
-    "/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
-    "/resource:"+str(payload)+",payload","/out:"+str(out/"Dex-Setup.exe"),"Setup.cs")
+def compile_setup(destination, resource, name):
+    run(compiler, "/nologo", "/target:winexe", "/platform:x64", "/codepage:65001",
+        "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
+        f"/resource:{resource},{name}", "/out:" + str(destination), "Setup.cs")
+
+
+compile_setup(out / "Dex-Setup.exe", payload, "payload")
+parts = ROOT / "kurulum"
+parts.mkdir(exist_ok=True)
+manifest = ROOT / "build/hashes.txt"
+with payload.open("rb") as stream, manifest.open("w", encoding="ascii") as hashes:
+    count = 0
+    while block := stream.read(44 * 1024 * 1024):
+        count += 1
+        (parts / f"dex.{count:03d}").write_bytes(block)
+        hashes.write(hashlib.sha256(block).hexdigest().upper() + "\n")
+for part in parts.glob("dex.[0-9][0-9][0-9]"):
+    if int(part.suffix[1:]) > count:
+        part.unlink()
+compile_setup(ROOT / "Dex-Setup.exe", manifest, "hashes")
+package_download()

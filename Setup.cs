@@ -4,6 +4,8 @@ using System.IO.Compression;
 using System.Windows.Forms;
 using System.Drawing;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Threading;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using System.Collections.Generic;
@@ -14,9 +16,9 @@ class Setup : Form {
     static string Exe { get { return Path.Combine(Target, "Dex.exe"); } }
     Label status = new Label { Width=455, Height=55, Text="Windows için kişisel asistanını kur. İlk açılışta Gemini anahtarını girebilir veya yerel modu seçebilirsin." };
     CheckBox voice = Option("Türkçe yerel ses paketlerini indir", true);
-    CheckBox chat = Option("Yerel sohbet • Ollama ve Qwen 3 (1 GB üzeri)", false);
-    CheckBox phone = Option("Telefon kumandası • Tailscale", false);
-    CheckBox ocr = Option("Ekran metni tanıma • Tesseract", false);
+    CheckBox chat = Option("Yerel sohbet • Ollama ve Qwen 3 (1 GB üzeri)", true);
+    CheckBox phone = Option("Telefon kumandası • Tailscale", true);
+    CheckBox ocr = Option("Ekran metni tanıma • Tesseract", true);
     CheckBox shortcut = Option("Masaüstüne kısayol ekle", true);
     Button go = new Button {Text="Kur ve başlat", Width=445, Height=44, BackColor=Color.Turquoise, ForeColor=Color.Black, FlatStyle=FlatStyle.Flat};
     bool busy;
@@ -31,14 +33,47 @@ class Setup : Form {
         panel.Controls.AddRange(new Control[]{
             new Label {Text="D E X",Font=new Font("Segoe UI",20,FontStyle.Bold),ForeColor=Color.Turquoise,Height=48,Width=400},
             status,voice,chat,phone,ocr,shortcut,
-            new Label {Text="Ek uygulamalar için WinGet ve internet gerekir. Windows izin isteyebilir. Güncellemeden önce Dex’i kapat.",Width=450,Height=55},go});
+            new Label {Text="Tam kurulum birkaç GB indirir. WinGet ve internet gerekir. Windows izin isteyebilir. Güncellemeden önce Dex’i kapat.",Width=450,Height=55},go});
         Controls.Add(panel); AutoSize=true; AutoSizeMode=AutoSizeMode.GrowAndShrink;
         FormClosing+=(s,e)=>e.Cancel=busy;
         go.Click+=Install;
     }
+    static Stream OpenPayload() {
+        var assembly = Assembly.GetExecutingAssembly();
+        Stream embedded = assembly.GetManifestResourceStream("payload");
+        if (embedded != null) return embedded;
+
+        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
+                                  FileShare.None, 81920, FileOptions.DeleteOnClose);
+        try {
+            using (var manifest = new StreamReader(assembly.GetManifestResourceStream("hashes")))
+            using (var sha = SHA256.Create()) {
+                string hash;
+                int index = 0;
+                while ((hash = manifest.ReadLine()) != null) {
+                    string part = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "kurulum",
+                                               "dex." + (++index).ToString("D3"));
+                    if (!File.Exists(part))
+                        throw new InvalidDataException("Tüm ZIP dosyasını bir klasöre ayıkla ve kurulumu oradan aç.");
+                    using (var input = File.OpenRead(part)) {
+                        if (BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "") != hash)
+                            throw new InvalidDataException("Kurulum dosyası bozuk. ZIP dosyasını yeniden indir.");
+                        input.Position = 0;
+                        input.CopyTo(file);
+                    }
+                }
+            }
+            file.Position = 0;
+            return file;
+        } catch {
+            file.Dispose();
+            throw;
+        }
+    }
     static void Extract() {
         Directory.CreateDirectory(Target);
-        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
+        using(var stream=OpenPayload())
         using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)) {
             foreach(var item in zip.Entries) {
                 var path=Path.GetFullPath(Path.Combine(Target,item.FullName));
@@ -61,6 +96,19 @@ class Setup : Form {
         return Run(winget,"list -e --source winget --id "+id+" --disable-interactivity") ||
             Run(winget,"install -e --source winget --id "+id+" --silent --disable-interactivity --accept-source-agreements");
     }
+    static bool InstallChat() {
+        string ollama = Path.Combine(Local, @"Programs\Ollama\ollama.exe");
+        if (!File.Exists(ollama) && !Package("Ollama.Ollama")) return false;
+        if (!File.Exists(ollama)) return false;
+        if (!Run(ollama, "list")) {
+            using (Process.Start(new ProcessStartInfo(ollama, "serve") {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Target
+            })) {
+                for (int i = 0; i < 20 && !Run(ollama, "list"); ++i) Thread.Sleep(500);
+            }
+        }
+        return Run(ollama, "show qwen3:1.7b") || Run(ollama, "pull qwen3:1.7b");
+    }
     static void Link(Environment.SpecialFolder folder) {
         dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         dynamic link=shell.CreateShortcut(Path.Combine(Environment.GetFolderPath(folder),"Dex.lnk"));
@@ -75,11 +123,12 @@ class Setup : Form {
             if(!await Task.Run(()=>Run(Exe,"--self-test"))) throw new Exception("Dex başlangıç testi başarısız oldu.");
             if(voice.Checked) {
                 status.Text="Türkçe konuşma ve dinleme modelleri indiriliyor…";
-                if(!await Task.Run(()=>Run(Exe,"--install-voice"))) failed.Add("Türkçe ses");
+                if(!await Task.Run(()=>Run(Exe,"--install-voice") || Run(Exe,"--install-voice")))
+                    failed.Add("Türkçe ses");
             }
             if(chat.Checked) {
                 status.Text="Ollama ve Qwen indiriliyor. Birkaç dakika sürebilir…";
-                if(!await Task.Run(()=>Package("Ollama.Ollama") && Run(Path.Combine(Local,@"Programs\Ollama\ollama.exe"),"pull qwen3:1.7b"))) failed.Add("Ollama / Qwen");
+                if(!await Task.Run(()=>InstallChat())) failed.Add("Ollama / Qwen");
             }
             if(phone.Checked) {
                 status.Text="Tailscale kuruluyor…";
@@ -91,11 +140,19 @@ class Setup : Form {
             }
             Link(Environment.SpecialFolder.Programs);
             if(shortcut.Checked) Link(Environment.SpecialFolder.DesktopDirectory);
-            if(failed.Count>0) MessageBox.Show("Dex kuruldu. Tamamlanamayan ekler için interneti ve WinGet’i kontrol edip kurulumu tekrarla.\n"+String.Join(", ",failed));
+            if (failed.Count > 0 && MessageBox.Show(
+                "Tamamlanamayan bileşenler: " + String.Join(", ", failed) +
+                "\nBağlantını ve WinGet’i kontrol edip yeniden dene. İptal ile mevcut özellikleri kullanabilirsin.",
+                "Dex", MessageBoxButtons.RetryCancel) == DialogResult.Retry) {
+                busy = false;
+                go.Enabled = voice.Enabled = chat.Enabled = phone.Enabled = ocr.Enabled = shortcut.Enabled = true;
+                status.Text = "Tekrar denemek için Kur ve başlat’a bas.";
+                return;
+            }
             Process.Start(new ProcessStartInfo(Exe){WorkingDirectory=Target});
             busy=false; Close();
         } catch(Exception ex) {
-            busy=false; status.Text="Dex’i kapatıp tekrar dene. "+ex.Message;
+            busy=false; status.Text=ex.Message;
             go.Enabled=voice.Enabled=chat.Enabled=phone.Enabled=ocr.Enabled=shortcut.Enabled=true;
         }
     }
