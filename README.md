@@ -1,6 +1,6 @@
 # Dex
 
-Windows için Türkçe sesli masaüstü asistanı. Uygulama açar, kod üretir, ekranı analiz eder, hava durumu ve namaz vakitlerini gösterir. Android kumandasıyla kullanılabilir.
+Windows için Türkçe sesli masaüstü asistanı. Uygulama açar, kod üretir, ekranı analiz eder,Web aramaları yapar,Videolar açar, hava durumu ve namaz vakitlerini gösterir.(BÜTÜN Özellikleri sayılmamıştır.)Android kumandasıyla kullanılabilir.kurup inceleye bilir,"Dex bütün özelliklerini say" veya benzeri bir sesli komut veya yazılı komut ile yapabildiklerinin hepsini öğrenebilirsiniz.
 
 ## İlk kurulum
 
