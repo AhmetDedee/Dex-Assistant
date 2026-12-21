@@ -128,7 +128,8 @@ def test_screen_point_on_left_hand_monitor_without_ocr(monkeypatch):
     bounds = (-1600, 100, 1001, 501)
     answer = ScreenAnswer("Sonuç\n**CURSOR_TARGET:** D) 20\nCURSOR_POINT: 250,800", 3, bounds, None)
     monkeypatch.setattr(ui, "pytesseract", None)
-    assert ui.DexUI._find_screen_answer_target(None, answer, None, bounds) == (-1350, 500)
+    assert answer.point == (-1350, 500)
+    assert ui.DexUI._find_screen_answer_target(None, answer, None, bounds) is None
     assert ui._remove_cursor_target_line(answer) == "Sonuç"
 
 

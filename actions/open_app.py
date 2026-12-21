@@ -70,7 +70,12 @@ def open_app(app_name: str) -> str:
         return "Uygulama adı belirtilmedi."
 
     normalized = app_name.lower().strip()
-    resolved = APP_ALIASES.get(normalized, app_name)
+    resolved = APP_ALIASES.get(normalized)
+    if not resolved:
+        from phone_desktop import app_name as installed, launch
+        if installed(app_name):
+            return launch(app_name)
+        return "Kayıtlı uygulama bulunamadı."
 
     # URI scheme (ms-settings: vb.)
     if any(resolved.startswith(scheme) for scheme in URI_SCHEMES):
@@ -81,7 +86,7 @@ def open_app(app_name: str) -> str:
             return f"'{app_name}' açılamadı: {e}"
 
     # PATH'teki executable
-    exe_path = shutil.which(resolved)
+    exe_path = shutil.which(resolved + ".exe")
     if exe_path:
         try:
             subprocess.Popen([exe_path], shell=False)
@@ -89,9 +94,11 @@ def open_app(app_name: str) -> str:
         except Exception as e:
             return f"'{app_name}' açılamadı: {e}"
 
-    # os.startfile son çare
+    from phone_desktop import app_name as installed, launch
+    if installed(app_name):
+        return launch(app_name)
     try:
-        os.startfile(resolved)
+        os.startfile(resolved + ".exe")
         return f"{app_name} açıldı."
-    except Exception as e:
-        return f"'{app_name}' bulunamadı veya açılamadı: {e}"
+    except OSError:
+        return f"{app_name} bulunamadı."

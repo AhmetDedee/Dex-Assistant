@@ -67,6 +67,14 @@ def local_action(text):
     normalized = re.sub(r"^(?:dex|deks)\s+", "", normalized)
     if re.search(r"\b(hava durumu|namaz|ezan|haberler|döviz|borsa|internet|youtube|whatsapp|google|web|trafik|kur fiyatı)\b", normalized):
         return "Yerel moddayım. Güncel internet verilerine erişemiyorum."
+    from actions.offline_commands import match_offline_command
+    command = match_offline_command(text)
+    if command and command.name in ("internet_required", "get_weather"):
+        return "Yerel moddayım. Bu işlem internet bağlantısı gerektirir."
+    if command and command.name == "sys_info":
+        return sys_info(command.argument)
+    if command and command.name == "open_app":
+        return open_app(command.argument)
     meeting = re.fullmatch(r"(bugün|yarın) (?:saat )?(\d{1,2})(?:[:.](\d{2}))? (.+?) takvime ekle", normalized)
     if meeting:
         from actions.calendar import add_calendar_event

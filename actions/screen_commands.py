@@ -7,6 +7,11 @@ import unicodedata
 
 
 SCREEN_COMMANDS = {
+    "ekrandaki soruyu coz": "solve",
+    "dex ekrandaki soruyu coz": "solve",
+    "dex soruyu coz": "solve",
+    "ekrandaki sorulari coz": "solve",
+    "ekrani analiz et": "analyze",
     "dex ekrandaki sorular": "solve",
     "dex ekrandaki sorulari": "solve",
     "dex ekrandaki sorulari coz": "solve",

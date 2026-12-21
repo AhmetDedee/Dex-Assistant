@@ -19,7 +19,7 @@ Anahtarın yoksa **Anahtarsız yerel mod** seçeneğini kullan. Ayarlar’dan an
 | Türkçe ses | Vosk ve Piper ile yerel dinleme ve konuşma sağlar. |
 | Yerel sohbet | Ollama ve Qwen 3 1.7B indirir. İnternetsiz serbest sohbet ve kod üretimi sağlar. Birkaç GB boş alan ayır. |
 | Telefon kumandası | Tailscale kurar. Eşleştirme adımları aşağıda. |
-| Ekran metni tanıma | Tesseract ile ekrandaki yazıları bulmaya yardımcı olur. |
+| Ekran metni tanıma | Tesseract ile cevap konumunu doğrular. Hedef okunamıyorsa veya değiştiyse imleç hareket etmez. |
 
 Ek uygulamalar WinGet kullanır ve Windows izin isteyebilir. İndirme başarısızsa Dex’i kapat, Windows App Installer ve internet bağlantısını kontrol et, kurulumu tekrarla. Ollama kuruluysa PowerShell’de **ollama pull qwen3:1.7b** çalıştırabilirsin.
 

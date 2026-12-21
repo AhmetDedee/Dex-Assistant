@@ -48,6 +48,7 @@ from actions.whatsapp  import send_whatsapp_message, save_whatsapp_contact
 from actions.media     import play_media
 from actions.weather   import get_weather_summary
 from actions.screen_vision import analyze_screen, solve_screen_question
+from actions.screen_commands import get_screen_command_action, is_screen_command_prefix
 from actions.youtube_stats import get_youtube_channel_report
 from actions.code_writer import write_code_file
 from actions.code_style import CODE_INSTRUCTION, code_only
@@ -76,7 +77,20 @@ CHANNELS         = 1
 SEND_SAMPLE_RATE = 16000
 CHUNK_SIZE       = 640
 SEND_AUDIO_MIME_TYPE = f"audio/pcm;rate={SEND_SAMPLE_RATE}"
-pya              = pyaudio.PyAudio()
+pya = None
+
+
+def get_pyaudio():
+    global pya
+    if pya is None:
+        try:
+            pya = pyaudio.PyAudio()
+        except (OSError, RuntimeError):
+            return None
+    return pya
+
+
+get_pyaudio()
 
 
 def _capture_frame_count(sample_rate: int) -> int:
@@ -659,6 +673,7 @@ class DexLive(VoiceRuntime):
         self.out_queue      = None
         self._loop          = None
 
+        self.ui.on_analyze_screen = self._on_analyze_screen
         self.ui.on_text_command  = self._on_text_command
         self.ui.on_pause_toggle  = self._on_pause_toggle
         self.ui.on_effects_state_change = self._on_effects_state_change
@@ -723,7 +738,10 @@ class DexLive(VoiceRuntime):
         }
         if device.index is not None:
             open_args["input_device_index"] = device.index
-        return await asyncio.to_thread(pya.open, **open_args)
+        backend = get_pyaudio()
+        if backend is None:
+            raise OSError("Mikrofon açılamadı.")
+        return await asyncio.to_thread(backend.open, **open_args)
 
     def _focus_ui_section_for_tool(self, tool_name: str, args: dict):
         if tool_name == "sys_info":
@@ -739,7 +757,6 @@ class DexLive(VoiceRuntime):
         if self._paused:
             return
         normalized = str(text or "").strip()
-        self._last_user_text = normalized
         if self._handle_local_command(normalized):
             return
         self.ui.write_log(f"Siz: {text}")
@@ -752,13 +769,22 @@ class DexLive(VoiceRuntime):
         asyncio.run_coroutine_threadsafe(self._send_text(self.session, normalized), self._loop)
 
     async def _send_text(self, session, text):
-        if self.ui.local_only or self.session is not session or self._paused:
-            return
-        try:
-            await session.send_realtime_input(text=text)
-        except Exception as exc:
-            self.ui.write_log(f"ERR: Metin gönderilemedi. {explain_error(exc)}")
-            self.reconfigure.set()
+        # Keep each tool call associated with the text that initiated its turn.
+        if not hasattr(self, "_typed_lock"):
+            self._typed_lock = asyncio.Lock()
+        async with self._typed_lock:
+            if self.ui.local_only or self.session is not session or self._paused:
+                return
+            self._last_user_text = text
+            self._typed_done = asyncio.Event()
+            try:
+                await session.send_realtime_input(text=text)
+                await asyncio.wait_for(self._typed_done.wait(), timeout=90)
+            except Exception as exc:
+                self.ui.write_log(f"ERR: Metin yanıtı tamamlanamadı. {explain_error(exc)}")
+                self.reconfigure.set()
+            finally:
+                self._typed_done = None
 
     def _on_inline_write(self, prompt: str) -> str:
         if self._paused:
@@ -778,13 +804,25 @@ class DexLive(VoiceRuntime):
             raise RuntimeError("Dex duraklatıldı, kod eklenmedi.")
         return code
 
+    def _on_analyze_screen(self):
+        if self._paused or self.ui.local_only or not get_api_key().strip():
+            self.ui.write_log("SYS: Ekran analizi için çevrimiçi mod gerekli.")
+            return
+        try:
+            self.ui.set_state("ANALYZING")
+            self.ui.write_log("Dex: " + analyze_screen("Ekranı analiz et", "active_window"))
+        except Exception as exc:
+            self.ui.write_log(f"ERR: Ekran analizi tamamlanamadı. {exc}")
+        finally:
+            self.ui.set_state("LISTENING")
+
     def _on_solve_question(self):
         """Global '-' hotkey: solve the visible question without speaking."""
         if self._paused:
             self.ui.write_log("⚠️ Dex duraklatılmış, ekran analiz edilemiyor.")
             return
 
-        if not self._loop or not self.session or self.ui.local_only:
+        if self.ui.local_only or not get_api_key().strip():
             self.ui.write_log("SYS: Ekran analizi için çevrimiçi mod gerekli.")
             return
 
@@ -837,7 +875,7 @@ class DexLive(VoiceRuntime):
 
     def _is_local_command_prefix(self, text: str) -> bool:
         normalized = self._normalize_command_text(text)
-        if is_close_all_apps_command_prefix(text):
+        if is_screen_command_prefix(text) or is_close_all_apps_command_prefix(text):
             return True
         phrases = (
             "dex gorunmez", "dex gizlen", "dex kaybol", "dex saklan",
@@ -890,6 +928,11 @@ class DexLive(VoiceRuntime):
         return False
 
     def _handle_local_command(self, text: str) -> bool:
+        screen = get_screen_command_action(text)
+        if screen:
+            callback = self.ui._solve_screen_question if screen == "solve" else self.ui._analyze_screen
+            self.ui.root.after(0, callback)
+            return True
         if self._handle_visibility_command(text):
             return True
 
@@ -940,11 +983,14 @@ class DexLive(VoiceRuntime):
             "baglanti",
             "bağlantı",
             "gerekli.",
+            "yapılmadı", "gönderilmedi", "başlatılamadı", "iptal edildi", "taşınamadı", "taşınmadı",
         )
         return any(marker in text for marker in error_markers)
 
     @staticmethod
     def _should_play_success_sfx(tool_name: str, args: dict, result) -> bool:
+        if DexLive._result_looks_like_error(result) or not result:
+            return False
         action_tools = {
             "open_app",
             "add_calendar_event",
@@ -1020,8 +1066,14 @@ class DexLive(VoiceRuntime):
 
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
+        if name in ("analyze_screen", "solve_screen_question"):
+            ui = getattr(self, "ui", None)
+            if not ui or getattr(ui, "local_only", False) or getattr(self, "_paused", False):
+                return types.FunctionResponse(id=fc.id, name=name, response={"result": "Ekran analizi yalnızca etkin çevrimiçi oturumda kullanılabilir."})
+            if get_screen_command_action(getattr(self, "_last_user_text", "")):
+                return types.FunctionResponse(id=fc.id, name=name, response={"result": "Bu ekran komutunu Dex zaten işliyor."})
         args = dict(fc.args or {})
-        print(f"[DEX] 🔧 {name} {args}")
+        print(f"[DEX] 🔧 {name}")
         self.ui.set_state("THINKING")
 
         loop   = asyncio.get_event_loop()
@@ -1328,7 +1380,7 @@ class DexLive(VoiceRuntime):
                     stream.read, capture_frame_count, exception_on_overflow=False)
                 if self.wake_listener:
                     self.wake_listener.process_audio(data)
-                if not self.ui.muted and not self._paused:
+                if not self.ui.muted and not self._paused and not getattr(self, "_typed_done", None):
                     live_audio = convert_pcm16_to_live_rate(
                         data,
                         opened_device.sample_rate,
@@ -1436,6 +1488,8 @@ class DexLive(VoiceRuntime):
                         tool_requested = True
 
                     if sc and sc.turn_complete:
+                        if getattr(self, "_typed_done", None):
+                            self._typed_done.set()
                         full_in = "".join(input_text).strip()
                         if full_in:
                             self._last_user_text = full_in
@@ -1519,6 +1573,8 @@ def main():
     input_devices = []
     enumeration_error = None
     try:
+        if get_pyaudio() is None:
+            raise OSError("Windows ses sistemi kullanılamıyor.")
         input_devices = list_audio_input_devices(
             pya, SEND_SAMPLE_RATE, CHANNELS, FORMAT
         )

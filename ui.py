@@ -191,7 +191,8 @@ def _cursor_match_tokens(value: str):
         flags=re.IGNORECASE,
     )
     text = re.sub(r"\\(?:left|right|displaystyle|mathrm|text)\b", " ", text)
-    text = _normalize_answer_text(text)
+    text = re.sub(r"(?<=\d)[,.](?=\d)", "decimalpoint", text)
+    text = _normalize_answer_text(text).replace("decimalpoint", ".")
     tokens = re.findall(r"[a-z]+|[0-9]+(?:[.,][0-9]+)?|[+\-/]", text)
 
     merged = []
@@ -215,7 +216,7 @@ def _remove_cursor_target_line(answer: str) -> str:
     return re.sub(r"(?im)^[ \t*\x60]*CURSOR_(?:TARGET|POINT)\s*[:*\x60]+[^\n]*(?:\n|$)", "", str(answer or "")).rstrip()
 
 
-def _find_ocr_target_bbox(data, target: str, origin_x: int = 0, origin_y: int = 0):
+def _find_ocr_target_bbox(data, target: str, origin_x: int = 0, origin_y: int = 0, estimate=None):
     target_tokens = _cursor_match_tokens(target)
     if not target_tokens:
         return None
@@ -242,7 +243,7 @@ def _find_ocr_target_bbox(data, target: str, origin_x: int = 0, origin_y: int = 
         current["height"] = max(current["height"], row[2])
 
     option_target = len(target_tokens) >= 2 and target_tokens[0] in {"a", "b", "c", "d", "e"}
-    exact_match = None
+    matches = []
     for row in grouped:
         row["words"].sort(key=lambda word: word[1])
         flat = [(token, index) for _, _, _, tokens, index in row["words"] for token in tokens]
@@ -258,10 +259,35 @@ def _find_ocr_target_bbox(data, target: str, origin_x: int = 0, origin_y: int = 
             top = min(data["top"][index] for index in indices)
             right = max(data["left"][index] + data["width"][index] for index in indices)
             bottom = max(data["top"][index] + data["height"][index] for index in indices)
-            exact_match = (origin_x + (left + right) / 2, origin_y + (top + bottom) / 2)
-            if option_target:
-                return exact_match
-    return exact_match
+            words = list(dict.fromkeys(i for _, i in flat[start:start + len(target_tokens)]))
+            if any(data["left"][j] - data["left"][i] - data["width"][i] >
+                   max(48, 4 * row["height"]) for i, j in zip(words, words[1:])):
+                continue
+            end = start + len(target_tokens)
+            if end < len(flat) and flat[end][0] in ("+", "-", "/"):
+                continue
+            if start and not option_target and flat[start-1][0] in ("-", "/"):
+                continue
+            matches.append((origin_x + (left + right) / 2, origin_y + (top + bottom) / 2))
+    if len(matches) == 1:
+        return matches[0]
+    if matches and estimate:
+        nearby = sorted((math.dist(pt, estimate), pt) for pt in matches)
+        if nearby[0][0] <= 55 and nearby[1][0] - nearby[0][0] >= 35:
+            return nearby[0][1]
+    return None
+
+
+def _answer_region_unchanged(before, after, point, bounds):
+    from PIL import ImageChops
+    if before.size != after.size:
+        return False
+    x, y = (round((v-o)*size/span) for v,o,size,span in zip(point,bounds,before.size,bounds[2:]))
+    if not (0 <= x < before.width and 0 <= y < before.height):
+        return False
+    box = (max(0,x-75), max(0,y-24), min(before.width,x+76), min(before.height,y+25))
+    diff = ImageChops.difference(before.crop(box), after.crop(box)).convert("L")
+    return sum(diff.histogram()[35:]) <= 10
 
 
 def _resolve_log_cursor_target(bbox, root_x: int, root_y: int, widget_w: int = 0, widget_h: int = 0):
@@ -648,6 +674,7 @@ class SoundManager:
 
 class DexUI:
     def __init__(self):
+        self._ui_thread_id = threading.get_ident()
         self.root = tk.Tk()
         self.root.title("D.E.X")
         self.root.update_idletasks()
@@ -1639,6 +1666,17 @@ class DexUI:
             self.write_log("SYS: Dex devam ediyor...")
         self._sync_sound_state()
 
+    def _analyze_screen(self):
+        callback = getattr(self, "on_analyze_screen", None)
+        if callback and not self._solve_in_progress:
+            self._solve_in_progress = True
+            def run():
+                try:
+                    callback()
+                finally:
+                    self.root.after(0, self._finish_screen_question)
+            threading.Thread(target=run, daemon=True).start()
+
     def _solve_screen_question(self):
         """Use the global minus-key handler to solve the visible question silently."""
         if self._solve_in_progress:
@@ -1732,6 +1770,9 @@ class DexUI:
             point = self._find_screen_answer_target(answer, image, bounds)
             if not point:
                 return "Doğru şıkkın ekrandaki konumu bulunamadı."
+            current, region, fresh = capture_question()
+            if (current, region) != (hwnd, bounds) or not _answer_region_unchanged(image, fresh, point, bounds):
+                return "Soru veya pencere değişti, imleç taşınmadı."
             if not _glide_cursor(point, hwnd, bounds):
                 return "Pencere veya imleç konumu değişti, hareket durduruldu."
         except Exception as exc:
@@ -1745,22 +1786,25 @@ class DexUI:
         if not target:
             return None
         estimate = getattr(answer, "point", None)
-        left, top, _, _ = bounds
-        if pytesseract is None:
-            return estimate
-        for mode in (11, 6):
-            try:
+        if pytesseract is None or image is None:
+            return None
+        left, top, width, height = bounds
+        try:
+            langs = pytesseract.get_languages(config="")
+            language = "+".join(lang for lang in ("tur", "eng") if lang in langs) or None
+            for mode in (6, 11):
                 data = pytesseract.image_to_data(
-                    image, config=f"--psm {mode}", output_type=pytesseract.Output.DICT,
-                    timeout=4,
-                )
-                point = _find_ocr_target_bbox(data, target, left, top)
+                    image, lang=language, config=f"--psm {mode}",
+                    output_type=pytesseract.Output.DICT, timeout=5)
+                hint = None
+                if estimate:
+                    hint = ((estimate[0]-left)*image.width/width, (estimate[1]-top)*image.height/height)
+                point = _find_ocr_target_bbox(data, target, estimate=hint)
                 if point:
-                    return point
-            except Exception as exc:
-                self.write_debug(f"OCR hedefi okunamadı. {exc}")
-                break
-        return estimate
+                    return (left + point[0]*width/image.width, top + point[1]*height/image.height)
+        except Exception as exc:
+            self.write_debug(f"OCR hedefi okunamadı. {exc}")
+        return None
 
     def _show_answer_when_idle(self, answer: str):
         if self.is_typing or self.typing_queue:
@@ -2134,6 +2178,9 @@ class DexUI:
 
     # ── State & callbacks ────────────────────────────────────────────────────
     def set_state(self, state: str):
+        if threading.get_ident() != getattr(self, "_ui_thread_id", threading.main_thread().ident):
+            self.root.after(0, self.set_state, state)
+            return
         previous = getattr(self, "_dex_state", "")
         self._dex_state = state
         self.speaking = (state == "SPEAKING")
@@ -2217,7 +2264,7 @@ class DexUI:
 
     # ── Log ──────────────────────────────────────────────────────────────────
     def write_log(self, text: str):
-        if threading.current_thread() is not threading.main_thread():
+        if threading.get_ident() != getattr(self, "_ui_thread_id", threading.main_thread().ident):
             self.root.after(0, self.write_log, text)
             return
         self.typing_queue.append(text)

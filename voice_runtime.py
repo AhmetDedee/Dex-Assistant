@@ -170,6 +170,8 @@ class VoiceRuntime:
                     self.ui.set_state("LISTENING")
 
     def _set_connection(self, session):
+        if getattr(self, "_typed_done", None):
+            self._typed_done.set()
         self._stop_output()
         self.session = session
         self._last_user_text = ""
