@@ -1,0 +1,5 @@
+{
+  "version": "1.1.0",
+  "notes": "• Türkçe dinleme modeli artık kurulumla birlikte gelir.\n• Google ücretsiz erişimi reddederse yerel sohbet devam eder.\n• Windows ses hatası -9999 için aynı cihazda alternatif biçimler denenir.\n• Sesli kapatma komutu konuşma bitince doğrulanır.\n• İlk komutta araç hatası, boş yanıt veya hoparlör sorunu olduğunda sohbet açık kalır.\n• Geçici kopmalarda otomatik yeniden bağlanma, uyumsuz model için alternatif Live modeli.\n• Gemini anahtarı kaydedildiğinde otomatik bağlantı etkinleşir. Kota, erişim ve ağ hataları ayrı gösterilir.\n• WhatsApp yalnızca taslak hazırlar. Gönderimi kullanıcı yapar.\n• Ayarlar → Güncellemeler üzerinden yeni sürümleri inceleyebilirsin.",
+  "code": "main.py\n    full_in = await self._verify_exit(full_in, exit_request)\n\nvoice_runtime.py\n    if error and free_tier_unavailable(error):\n        self.gemini_blocked = True\n\nbuild_public.py\n    voice_files.extractall(speech)"
+}

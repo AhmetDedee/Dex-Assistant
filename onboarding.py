@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import messagebox
 import webbrowser
 
-from app_config import load_app_config, save_app_config
+from app_config import clean_gemini_key, load_app_config, save_app_config
 
 
 def welcome():
@@ -19,7 +19,12 @@ def welcome():
     def finish(local=False):
         nonlocal finished
         key = "" if local else entry.get().strip()
-        if not local and (len(key) < 16 or any(c.isspace() for c in key)):
+        try:
+            key = clean_gemini_key(key)
+        except ValueError as error:
+            messagebox.showwarning("Dex", str(error))
+            return
+        if not local and not key:
             messagebox.showwarning("Dex", "Gemini API anahtarını kontrol et.")
             return
         try:

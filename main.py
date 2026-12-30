@@ -20,6 +20,19 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+# MSYS2 cannot load the Windows CPython wheels used by Dex.
+if __name__ == "__main__" and not getattr(sys, "frozen", False) and sys.platform == "win32":
+    import sysconfig
+    if sysconfig.get_platform().startswith("mingw"):
+        import subprocess
+        from pathlib import Path
+        script = Path(__file__).resolve()
+        for folder in (".venv", "venv"):
+            python = script.parent / folder / "Scripts" / "python.exe"
+            if python.is_file() and python.resolve() != Path(sys.executable).resolve():
+                raise SystemExit(subprocess.call([str(python), str(script), *sys.argv[1:]]))
+        raise SystemExit("Dex için Windows Python 3.12 gerekli. README.md içindeki kurulum adımlarını izleyin.")
+
 import pyaudio  # type: ignore[reportMissingModuleSource]
 from google import genai  # type: ignore[reportMissingImports]
 from google.genai import types  # type: ignore[reportMissingImports]
@@ -32,6 +45,7 @@ from audio_input import (
     MicrophoneGain,
     convert_pcm16_to_live_rate,
     list_audio_input_devices,
+    open_capture,
     load_selected_audio_input,
     save_selected_audio_input,
 )
@@ -52,7 +66,10 @@ from actions.screen_commands import get_screen_command_action, is_screen_command
 from actions.youtube_stats import get_youtube_channel_report
 from actions.code_writer import write_code_file
 from actions.code_style import CODE_INSTRUCTION, code_only
-from actions.shutdown import shutdown_dex
+from actions.shutdown import (
+    ambiguous_caption, confirm_voice_shutdown, is_dex_shutdown, is_local_voice_shutdown,
+    may_recheck_audio, normalize_command, shutdown_dex,
+)
 from actions.close_apps import (
     close_all_apps_except_dex,
     is_close_all_apps_command,
@@ -69,7 +86,7 @@ PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 CONTROL_TOKEN_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 
 # ── Model ───────────────────────────────────────────────────────────────────
-LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
 
 # ── Audio ───────────────────────────────────────────────────────────────────
 FORMAT           = pyaudio.paInt16
@@ -520,17 +537,7 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "send_whatsapp_message",
-        "description": (
-            "WhatsApp Desktop veya WhatsApp Web üzerinden mesaj taslağı açar veya mesajı gönderir. "
-            "Kişi adı veya telefon numarasıyla çalışabilir. "
-            "Telefon numarası verilmemişse kişi adını önce kayıtlı WhatsApp kişileri ve içe aktarılan telefon rehberinde ara. "
-            "Kişi bu kayıtlarda yoksa kaydetme isteme; WhatsApp Desktop yeni sohbet aramasında ismi ara ve en üst/en yakın sonucu seç. "
-            "Kişi adındaki Türkçe ekleri ayıkla: 'ikizime' veya 'İkizim'e' kişi adı 'İkizim'dir. "
-            "'Dex ikizime günaydın yaz' komutunda recipient_name='İkizim', message='Günaydın', send_now=true kullan. "
-            "Mesaj içeriğiyle birlikte 'yaz', 'mesaj at', 'gönder', 'yolla' veya 'ilet' denirse send_now=true kullan. "
-            "Yalnızca 'hazırla', 'taslak aç', 'yaz ama gönderme' veya 'göndermeden' denirse send_now=false kullan. "
-            "Mesaj metni yoksa sohbeti aç, otomatik mesaj gönderme. Kişi araması WhatsApp Desktop ile yapılır."
-        ),
+        "description": "WhatsApp mesajını yalnızca taslak olarak açar. Kayıtlı kişi adını veya kullanıcının verdiği numarayı kullan. Gönder tuşuna kullanıcı basar.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -549,10 +556,6 @@ TOOL_DECLARATIONS = [
                 "app_target": {
                     "type": "STRING",
                     "description": "desktop | web | auto. Varsayılan auto, tercihen desktop."
-                },
-                "send_now": {
-                    "type": "BOOLEAN",
-                    "description": "Mesaj metniyle 'yaz/mesaj at/gönder' denirse true; açık taslak isteğinde false."
                 }
             }
         }
@@ -584,10 +587,16 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "shutdown_dex",
-        "description": "Yalnızca kullanıcı açıkça Dex'i kapatmasını istediğinde çağır. Ekran analizi veya imleci hareket ettirme isteğinde asla çağırma. Tüm/bütün uygulamaları kapatma isteğinde bu aracı kullanma.",
+        "description": "Yalnızca kullanıcı açıkça Dex'in kendisini kapatmayı emrettiğinde çağır. Bilgisayar, başka uygulamalar, olumsuz ifadeler, alıntılar ve sorular için çağırma. İşlemi Dex yönetir, sesli yanıt verme.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {}
+            "properties": {
+                "spoken_command": {
+                    "type": "STRING",
+                    "description": "Kullanıcının söylediği komutun tamamı. Duyduğun Türkçe sözcükleri aynen aktar, tahmin etme."
+                }
+            },
+            "required": ["spoken_command"]
         }
     },
     {
@@ -711,6 +720,7 @@ class DexLive(VoiceRuntime):
     def _on_pause_toggle(self, paused: bool):
         self._paused = bool(paused)
         if self._paused:
+            self._recent_audio.clear()
             if getattr(self, "_loop", None):
                 self._loop.call_soon_threadsafe(self._stop_output)
             self.ui.set_state("PAUSED")
@@ -729,19 +739,14 @@ class DexLive(VoiceRuntime):
         self.ui.write_log(f"SYS: Mikrofon seçildi: {device.label}")
 
     async def _open_input_stream(self, device: AudioInputDevice):
-        open_args = {
-            "format": FORMAT,
-            "channels": device.channels,
-            "rate": device.sample_rate,
-            "input": True,
-            "frames_per_buffer": _capture_frame_count(device.sample_rate),
-        }
-        if device.index is not None:
-            open_args["input_device_index"] = device.index
         backend = get_pyaudio()
         if backend is None:
             raise OSError("Mikrofon açılamadı.")
-        return await asyncio.to_thread(backend.open, **open_args)
+        stream, rate, channels = await asyncio.to_thread(
+            open_capture, backend, device, FORMAT, _capture_frame_count,
+            prefer_native=getattr(self, "_retry_native_input", None) == device.identifier)
+        self._capture_rate, self._capture_channels = rate, channels
+        return stream
 
     def _focus_ui_section_for_tool(self, tool_name: str, args: dict):
         if tool_name == "sys_info":
@@ -754,7 +759,7 @@ class DexLive(VoiceRuntime):
             self.ui.focus_panel("weather", duration_ms=5600)
 
     def _on_text_command(self, text: str):
-        if self._paused:
+        if self._paused and not self._is_explicit_shutdown_command(text):
             return
         normalized = str(text or "").strip()
         if self._handle_local_command(normalized):
@@ -776,13 +781,16 @@ class DexLive(VoiceRuntime):
             if self.ui.local_only or self.session is not session or self._paused:
                 return
             self._last_user_text = text
+            if hasattr(self, "_recent_audio"):
+                self._recent_audio.clear()
             self._typed_done = asyncio.Event()
             try:
                 await session.send_realtime_input(text=text)
                 await asyncio.wait_for(self._typed_done.wait(), timeout=90)
             except Exception as exc:
-                self.ui.write_log(f"ERR: Metin yanıtı tamamlanamadı. {explain_error(exc)}")
-                self.reconfigure.set()
+                self.ui.write_log(f"SYS: Metin yanıtı tamamlanamadı. {explain_error(exc)}")
+                if self.session is session:
+                    self.reconfigure.set()
             finally:
                 self._typed_done = None
 
@@ -791,7 +799,7 @@ class DexLive(VoiceRuntime):
             raise RuntimeError("Dex duraklatılmış durumda.")
         import requests
         code = None
-        if not self.ui.local_only and get_api_key().strip():
+        if not self.ui.local_only and not self.gemini_blocked and get_api_key().strip():
             try:
                 code = generate_inline_code(prompt)
             except requests.RequestException as exc:
@@ -805,7 +813,7 @@ class DexLive(VoiceRuntime):
         return code
 
     def _on_analyze_screen(self):
-        if self._paused or self.ui.local_only or not get_api_key().strip():
+        if self._paused or self.ui.local_only or self.gemini_blocked or not get_api_key().strip():
             self.ui.write_log("SYS: Ekran analizi için çevrimiçi mod gerekli.")
             return
         try:
@@ -822,7 +830,7 @@ class DexLive(VoiceRuntime):
             self.ui.write_log("⚠️ Dex duraklatılmış, ekran analiz edilemiyor.")
             return
 
-        if self.ui.local_only or not get_api_key().strip():
+        if self.ui.local_only or self.gemini_blocked or not get_api_key().strip():
             self.ui.write_log("SYS: Ekran analizi için çevrimiçi mod gerekli.")
             return
 
@@ -850,28 +858,8 @@ class DexLive(VoiceRuntime):
             if getattr(self.ui, "_dex_state", "") == "ANALYZING":
                 self.ui.set_state("LISTENING")
 
-    @staticmethod
-    def _normalize_command_text(text: str) -> str:
-        normalized = text.lower().strip()
-        return normalized.replace('ç', 'c').replace('ğ', 'g').replace('ı', 'i').replace('ş', 's').replace('ü', 'u').replace('ö', 'o')
-
-    @classmethod
-    def _is_explicit_shutdown_command(cls, text: str) -> bool:
-        normalized = cls._normalize_command_text(text).replace("'", "").replace("’", "")
-        tokens = re.findall(r"[a-z0-9]+", normalized)
-        if tokens[-2:] in (["kapatir", "misin"], ["kapatir", "misiniz"], ["kapatabilir", "misin"], ["kapatabilir", "misiniz"]):
-            tokens = tokens[:-2] + ["kapat"]
-
-        if tokens in (["kapat"], ["cik"]):
-            return True
-
-        shutdown_verbs = {"kapat", "kapatin", "kapatilsin", "kapansin", "kapan", "cik"}
-        allowed_context = {"dex", "dexi", "uygulama", "uygulamayi", "kendini", "lutfen", "hemen", "artik"}
-        return (
-            bool(tokens)
-            and tokens[-1] in shutdown_verbs
-            and all(token in allowed_context or token in shutdown_verbs for token in tokens)
-        )
+    _normalize_command_text = staticmethod(normalize_command)
+    _is_explicit_shutdown_command = staticmethod(is_dex_shutdown)
 
     def _is_local_command_prefix(self, text: str) -> bool:
         normalized = self._normalize_command_text(text)
@@ -914,21 +902,24 @@ class DexLive(VoiceRuntime):
         ]
 
         for phrase in hide_phrases:
-            if phrase in normalized:
+            if normalized in (phrase, "dex "+phrase):
                 print(f"[Visibility] Hide komutu tespit: {phrase}")
                 self.ui.write_log("SYS: Dex arka plana gizleniyor...")
-                self.ui.hide_app()
+                self.ui.root.after(0, self.ui.hide_app)
                 return True
         for phrase in show_phrases:
-            if phrase in normalized:
+            if normalized in (phrase, "dex "+phrase):
                 print(f"[Visibility] Show komutu tespit: {phrase}")
                 self.ui.write_log("SYS: Dex görünür duruma getiriliyor...")
-                self.ui.show_app()
+                self.ui.root.after(0, self.ui.show_app)
                 return True
         return False
 
-    def _handle_local_command(self, text: str) -> bool:
-        screen = get_screen_command_action(text)
+    def _handle_local_command(self, text: str, *, offline_voice=False) -> bool:
+        if is_dex_shutdown(text) or (offline_voice and is_local_voice_shutdown(text)):
+            shutdown_dex(self.ui)
+            return True
+        screen = get_screen_command_action(normalize_command(text))
         if screen:
             callback = self.ui._solve_screen_question if screen == "solve" else self.ui._analyze_screen
             self.ui.root.after(0, callback)
@@ -936,7 +927,7 @@ class DexLive(VoiceRuntime):
         if self._handle_visibility_command(text):
             return True
 
-        if is_close_all_apps_command(text):
+        if not offline_voice and is_close_all_apps_command(text):
             self.ui.write_log("SYS: Dex hariç açık uygulamalar kapatılıyor...")
 
             def close_apps_worker():
@@ -946,12 +937,6 @@ class DexLive(VoiceRuntime):
             threading.Thread(target=close_apps_worker, daemon=True).start()
             return True
 
-        normalized = self._normalize_command_text(text)
-        if self._is_explicit_shutdown_command(normalized):
-            self.ui.write_log("SYS: Dex kapatılıyor...")
-            self.ui.sound.stop_all()
-            threading.Thread(target=shutdown_dex, daemon=True).start()
-            return True
         return False
 
     def speak_error(self, tool_name: str, error: str):
@@ -1000,12 +985,6 @@ class DexLive(VoiceRuntime):
         }
         if tool_name in action_tools:
             return True
-
-        if tool_name == "send_whatsapp_message":
-            text = str(result or "").lower()
-            if bool(args.get("send_now", False)):
-                return "gönderildi" in text or "gonderildi" in text
-            return False
 
         return False
 
@@ -1073,7 +1052,7 @@ class DexLive(VoiceRuntime):
             if get_screen_command_action(getattr(self, "_last_user_text", "")):
                 return types.FunctionResponse(id=fc.id, name=name, response={"result": "Bu ekran komutunu Dex zaten işliyor."})
         args = dict(fc.args or {})
-        print(f"[DEX] 🔧 {name}")
+        print(f"[DEX] Tool: {name}")
         self.ui.set_state("THINKING")
 
         loop   = asyncio.get_event_loop()
@@ -1271,7 +1250,7 @@ class DexLive(VoiceRuntime):
                         args.get("message", ""),
                         args.get("phone_number", ""),
                         args.get("recipient_name", ""),
-                        bool(args.get("send_now", False)),
+                        False,
                         args.get("app_target", "auto"),
                     ),
                 )
@@ -1289,15 +1268,10 @@ class DexLive(VoiceRuntime):
                 result = r or "WhatsApp kişisi kaydedildi."
 
             elif name == "shutdown_dex":
-                if not self._is_explicit_shutdown_command(self._last_user_text):
-                    result = "Hata: Açık bir Dex kapatma isteği doğrulanamadı; Dex açık kaldı."
-                else:
-                    self.ui.write_log("SYS: Dex kapatılıyor...")
-                    self.ui.play_shutdown_sfx() if hasattr(self.ui, 'play_shutdown_sfx') else None
-                    self.ui.sound.stop_all()
-                    result = "Dex kapatılıyor. Hoşça kalın!"
-                    await loop.run_in_executor(None, shutdown_dex)
-                    return types.FunctionResponse(id=fc.id, name=name, response={"result": result})
+                # Tool calls can precede, or arrive in the middle of, the caption.
+                # Only the completed user turn is allowed to close the UI.
+                return types.FunctionResponse(id=fc.id, name=name, response={
+                    "result": "Dex komutu yerelde işleyecek. Sesli yanıt verme."})
 
             elif name == "close_all_apps_except_dex":
                 if is_close_all_apps_command(self._last_user_text):
@@ -1309,22 +1283,22 @@ class DexLive(VoiceRuntime):
                 result = f"Bilinmeyen araç: {name}"
 
         except Exception as e:
-            result = f"Hata: {e}"
             had_exception = True
-            traceback.print_exc()
-            self.speak_error(name, e)
+            self.ui.write_debug(f"Araç hatası: {name} ({type(e).__name__})")
+            result = "Hata: Komut çalıştırılamadı."
+            self.ui.write_log(f"SYS: {name} komutu çalıştırılamadı.")
 
         tool_failed = self._result_looks_like_error(result)
         if tool_failed:
             if not had_exception:
-                self.ui.set_state("ERROR")
+                self.ui.write_debug(f"Araç işlemi sonuçlanmadı: {name}")
         elif self._should_play_success_sfx(name, args, result):
             self.ui.play_success_sfx()
 
-        if not tool_failed and not self.ui.muted:
+        if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
-        print(f"[DEX] 📤 {name} → {str(result)[:80]}")
+
         return types.FunctionResponse(
             id=fc.id, name=name,
             response={"result": result}
@@ -1333,10 +1307,26 @@ class DexLive(VoiceRuntime):
     async def _send_realtime(self):
         sent_chunks = 0
         while True:
-            audio_data = await self.out_queue.get()
-            if (not audio_data or getattr(self.ui, "local_only", False)
-                    or getattr(self.ui, "muted", False) or getattr(self, "_paused", False)):
+            try:
+                async with asyncio.timeout(10):
+                    audio_data = await self.out_queue.get()
+            except TimeoutError:
+                self._recent_audio.clear()
+                if self.ui.local_only:
+                    return
+                if getattr(self, "_typed_done", None):
+                    continue
+                await self.session.send_realtime_input(
+                    audio=types.Blob(data=bytes(1024),mime_type=SEND_AUDIO_MIME_TYPE))
                 continue
+            if (not audio_data or getattr(self, "_typed_done", None) or getattr(self.ui, "local_only", False)
+                    or getattr(self.ui, "muted", False) or getattr(self, "_paused", False)):
+                self._recent_audio.clear()
+                continue
+            # Server VAD has no explicit start/end markers. Retain at most 3 s
+            # of the current turn in RAM, solely for Turkish exit verification.
+            self._recent_audio.extend(audio_data)
+            del self._recent_audio[:-3 * SEND_SAMPLE_RATE * 2]
             await self.session.send_realtime_input(
                 audio=types.Blob(
                     data=audio_data,
@@ -1352,11 +1342,11 @@ class DexLive(VoiceRuntime):
                 )
 
     async def _listen_audio(self):
-        print("[DEX] 🎤 Mikrofon başladı")
+        print("[DEX] Microphone started")
         opened_device_id = self._selected_input_device_id
         opened_device = self._selected_input_device
-        capture_frame_count = _capture_frame_count(opened_device.sample_rate)
         stream = await self._open_input_stream(opened_device)
+        capture_frame_count = _capture_frame_count(self._capture_rate)
         monitored_chunks = 0
         window_peak = 0
         quiet_windows = 0
@@ -1369,9 +1359,7 @@ class DexLive(VoiceRuntime):
                     stream = await self._open_input_stream(requested_device)
                     opened_device = requested_device
                     opened_device_id = requested_device.identifier
-                    capture_frame_count = _capture_frame_count(
-                        opened_device.sample_rate
-                    )
+                    capture_frame_count = _capture_frame_count(self._capture_rate)
                     gain = MicrophoneGain()
                     monitored_chunks = window_peak = quiet_windows = 0
                     self._microphone_signal_seen = False
@@ -1383,8 +1371,8 @@ class DexLive(VoiceRuntime):
                 if not self.ui.muted and not self._paused and not getattr(self, "_typed_done", None):
                     live_audio = convert_pcm16_to_live_rate(
                         data,
-                        opened_device.sample_rate,
-                        opened_device.channels,
+                        self._capture_rate,
+                        self._capture_channels,
                         SEND_SAMPLE_RATE,
                     )
                     live_audio, chunk_peak = gain.process(live_audio)
@@ -1408,14 +1396,45 @@ class DexLive(VoiceRuntime):
                                 "ve Ayarlar bölümündeki mikrofon seçimini kontrol edin."
                             )
                         monitored_chunks = window_peak = 0
-        except Exception as e:
-            print(f"[DEX] ❌ Mikrofon: {e}")
+        except OSError:
+            self._retry_native_input = opened_device_id
             raise
         finally:
             stream.close()
 
+    @staticmethod
+    def _caption(parts):
+        return re.sub(r"(?:<noise>|\[noise\]|\[gürültü\]|<silence>)[.!]?", " ",
+                      "".join(parts), flags=re.IGNORECASE).strip()
+
+    async def _verify_exit(self, caption, command):
+        if is_dex_shutdown(caption):
+            return caption
+        if ambiguous_caption(caption) and (caption or self._recent_audio):
+            if is_dex_shutdown(command) and normalize_command(command).startswith("dex"):
+                return command
+        if self._recent_audio and (ambiguous_caption(caption) or may_recheck_audio(caption)):
+            try:
+                if await asyncio.to_thread(confirm_voice_shutdown, bytes(self._recent_audio)):
+                    return "Dex kapan"
+            except Exception:
+                self.ui.write_debug("Yerel kapatma doğrulaması kullanılamadı.")
+        self.ui.write_log("SYS: Kapatma isteği net duyulmadı. ‘Dex kendini kapat’ diyebilirsin.")
+        return caption
+
+    async def _safe_tool_response(self, fc):
+        # A local tool failure must not tear down the WebSocket task group.
+        try:
+            result = await self._execute_tool(fc)
+            result.model_dump_json()
+            return result
+        except Exception as exc:
+            self.ui.write_debug(f"Araç çalıştırılamadı: {fc.name} ({type(exc).__name__})")
+            self.ui.write_log(f"SYS: {fc.name} komutu tamamlanamadı. Sesli sohbet açık.")
+            return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": "Komut tamamlanamadı."})
+
     async def _receive_audio(self):
-        print("[DEX] 👂 Alım başladı")
+        print("[DEX] Live receiver started")
         try:
             while True:
                 input_text = []
@@ -1423,14 +1442,19 @@ class DexLive(VoiceRuntime):
                 output_transcription = []
                 suppress_response = False
                 tool_requested = False
+                exit_request = None
                 turn_interrupted = False
                 audio_received = False
                 received = False
                 async for response in self.session.receive():
                     received = True
-                    if getattr(self, "_paused", False) or getattr(self.ui, "local_only", False):
-                        continue
                     sc = getattr(response, "server_content", None)
+                    typed = getattr(self, "_typed_done", None)
+                    if sc and sc.turn_complete and typed is not None:
+                        typed.set()
+                    if getattr(self, "_paused", False) or getattr(self.ui, "local_only", False):
+                        self._recent_audio.clear()
+                        continue
                     interrupted_event = bool(
                         sc and getattr(sc, "interrupted", False)
                     )
@@ -1439,13 +1463,14 @@ class DexLive(VoiceRuntime):
                             if hasattr(self, "playback"):
                                 self._stop_output()
                             turn_interrupted = True
+                            self._recent_audio.clear()
                             model_text.clear()
                             output_transcription.clear()
 
                         if (
                             not suppress_response
                             and not interrupted_event
-                            and sc.output_transcription
+                            and getattr(sc, "output_transcription", None)
                         ):
                             raw_txt = str(sc.output_transcription.text or "").strip()
                             if raw_txt:
@@ -1455,15 +1480,13 @@ class DexLive(VoiceRuntime):
                                         self.ui.set_state("THINKING")
                                     output_transcription.append(txt)
 
-                        if sc.input_transcription:
+                        if getattr(sc, "input_transcription", None) and typed is None:
                             txt = str(sc.input_transcription.text or "").strip()
                             if txt:
                                 input_text.append(str(sc.input_transcription.text))
-                                self._last_user_text = "".join(input_text).strip()
+                                self._last_user_text = self._caption(input_text)
                                 self.ui.mark_user_activity(True)
                                 self.ui.set_state("THINKING")
-                                if not suppress_response and self._handle_visibility_command(self._last_user_text):
-                                    suppress_response = True
 
                         model_turn = getattr(sc, "model_turn", None)
                         if model_turn and model_turn.parts and not interrupted_event:
@@ -1477,23 +1500,30 @@ class DexLive(VoiceRuntime):
                             model_text.extend(
                                 part.text.strip()
                                 for part in model_turn.parts
-                                if part.text and not getattr(part, "thought", False)
+                                if getattr(part, "text", None) and not getattr(part, "thought", False)
                             )
                         elif not interrupted_event:
                             response_text = getattr(response, "text", None)
                             if response_text:
                                 model_text.append(str(response_text).strip())
 
-                    if getattr(response, "tool_call", None):
+                    tool_call = getattr(response, "tool_call", None)
+                    calls = getattr(tool_call, "function_calls", None) or ()
+                    if calls:
                         tool_requested = True
+                        for fc in calls:
+                            if fc.name == "shutdown_dex":
+                                exit_request = (fc.args or {}).get("spoken_command", "")
 
                     if sc and sc.turn_complete:
-                        if getattr(self, "_typed_done", None):
-                            self._typed_done.set()
-                        full_in = "".join(input_text).strip()
-                        if full_in:
+                        full_in = self._caption(input_text)
+                        noise = bool(input_text) and not full_in
+                        if exit_request is not None and not (typed or noise or turn_interrupted or self.ui.muted):
+                            full_in = await self._verify_exit(full_in, exit_request)
+                        self._recent_audio.clear()
+                        if full_in and not turn_interrupted and not self._paused and not self.ui.local_only:
                             self._last_user_text = full_in
-                            if not suppress_response and self._handle_local_command(full_in):
+                            if self._handle_local_command(full_in):
                                 suppress_response = True
                             self.ui.write_log(f"Siz: {full_in}")
 
@@ -1508,41 +1538,27 @@ class DexLive(VoiceRuntime):
                             if not audio_received and not turn_interrupted and hasattr(self, "playback"):
                                 await self._speak_local(full_out, self.epoch)
                             self.ui.set_state("LISTENING")
-                        elif audio_received:
+                        elif audio_received or turn_interrupted or noise:
                             self.ui.set_state("LISTENING")
-                        elif not tool_requested and not turn_interrupted and not full_in:
-                            self.ui.write_log(
-                                "ERR: Gemini oturumu tamamlandı ancak metin yanıtı üretmedi."
-                            )
-                            self.ui.write_debug(
-                                "Tamamlanan canlı oturumda yanıt metni yok.",
-                                level="ERROR",
-                            )
-                            self.ui.set_state("ERROR")
-                        elif not tool_requested and not turn_interrupted:
-                            self.ui.write_log(
-                                "ERR: Sesiniz algılandı ancak Gemini yanıt üretmedi."
-                            )
-                            self.ui.write_debug(
-                                "Kullanıcı transkripti alındı ancak metin yanıtı yok.",
-                                level="ERROR",
-                            )
-                            self.ui.set_state("ERROR")
+                        elif not tool_requested:
+                            if full_in or typed is not None:
+                                self.ui.write_log("SYS: Gemini yanıt vermedi. Bağlantı açık, komutu tekrarlayabilirsin.")
+                            self.ui.set_state("LISTENING")
 
-                    if response.tool_call and not suppress_response:
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
-                            print(f"[DEX] 📞 {fc.name}")
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses)
+                    if calls:
+                        replies = []
+                        for fc in calls:
+                            if suppress_response or turn_interrupted or (input_text and not self._caption(input_text)):
+                                reply = types.FunctionResponse(id=fc.id, name=fc.name, response={"result": "İşlem atlandı."})
+                            else:
+                                reply = await self._safe_tool_response(fc)
+                            replies.append(reply)
+                        await self.session.send_tool_response(function_responses=replies)
                 if not received:
                     raise ConnectionError("Gemini oturumu kapandı.")
 
         except Exception as e:
-            print(f"[DEX] ❌ Alım: {e}")
-            traceback.print_exc()
+            self.ui.write_debug(f"Canlı oturum: {explain_error(e)}")
             raise
 
     async def _prayer_notification_checker(self):
@@ -1596,6 +1612,9 @@ def main():
         selected_input_id = DEFAULT_INPUT_DEVICE_ID
 
     ui = DexUI()
+    import updates
+    from update_ui import UpdateCenter
+    ui.updates = UpdateCenter(ui, updates)
     ui.set_microphone_options(
         [(device.identifier, device.label) for device in input_devices],
         selected_input_id,
@@ -1689,7 +1708,7 @@ async def check_live():
 
 
 async def check_conversation():
-    """Two synthetic microphone turns through the normal sender, receiver and speaker."""
+    """Check a typed tool call and two synthetic voice turns without reading the microphone."""
     from actions.local_assistant import synthesize
     from types import SimpleNamespace
     if get_app_config_value("local_only", False) or not get_api_key():
@@ -1698,17 +1717,22 @@ async def check_conversation():
         pass
     ui = SimpleNamespace(muted=False, local_only=False, write_log=ignore,
                          write_debug=ignore, mark_user_activity=ignore,
-                         set_online=ignore, set_state=ignore)
+                         set_online=ignore, set_state=ignore, focus_panel=ignore)
 
     class TestLive(DexLive):
         def _build_config(self):
             cfg = super()._build_config()
-            cfg.system_instruction = "Yalnızca tek kısa Türkçe cümle söyle."
-            cfg.tools = None
+            cfg.system_instruction = "Saat sorusuna sys_info ile bak. Tüm yanıtlarda tek kısa Türkçe cümle söyle."
+            cfg.tools = [{"function_declarations": [d for d in TOOL_DECLARATIONS if d["name"] == "sys_info"]}]
             return cfg
 
-        async def _prayer_notification_checker(self):
-            await asyncio.Event().wait()
+        async def _execute_tool(self, fc):
+            if fc.name != "sys_info" or (fc.args or {}).get("query") not in ("time", "saat"):
+                return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": "Test"})
+            return await super()._execute_tool(fc)
+
+        def _handle_local_command(self, text, **kwargs):
+            return False
 
     live = TestLive(ui)
     cloud = asyncio.create_task(live._cloud(get_api_key(), LIVE_MODEL))
@@ -1721,6 +1745,15 @@ async def check_conversation():
                     await cloud
                     raise ConnectionError("Oturum kurulamadı.")
                 await asyncio.sleep(0.05)
+            await live._send_text(live.session, "Saat kaç? sys_info aracını time ile kullan.")
+            while not live.played_bytes or live.playing or not live.playback.empty():
+                if cloud.done():
+                    await cloud
+                    raise ConnectionError("İlk komutta bağlantı kesildi.")
+                if speaker.done():
+                    await speaker
+                await asyncio.sleep(.05)
+            sizes.append(live.played_bytes)
             for prompt in ("Merhaba, bana merhaba der misin?", "İki artı iki kaç eder?"):
                 before = live.played_bytes
                 chunks = await asyncio.to_thread(lambda: list(synthesize(prompt)))
@@ -1742,6 +1775,7 @@ async def check_conversation():
                 sizes.append(live.played_bytes - before)
             if cloud.done():
                 await cloud
+                raise ConnectionError("Oturum kapandı.")
             return f"Gemini Live OK, PCM bytes per turn: {sizes}"
     except Exception as exc:
         return explain_error(exc)
@@ -1760,12 +1794,10 @@ if __name__ == "__main__":
             sys.exit(2)
     elif "--self-test" in sys.argv:
         from app_config import protect, reveal
-        from actions.local_assistant import MODELS, ASR, speech_model, synthesize
+        from actions.local_assistant import speech_model
         assert reveal(protect("test")) == "test"
         assert (APP_DIR / "core/prompt.txt").is_file()
-        if (MODELS / ASR).is_dir():
-            speech_model()
-            assert next(iter(synthesize("Merhaba")))
+        speech_model()
     elif "--check-conversation" in sys.argv:
         (APP_DIR / "conversation-check.txt").write_text(asyncio.run(check_conversation()), encoding="utf-8")
     elif "--check-voice" in sys.argv:

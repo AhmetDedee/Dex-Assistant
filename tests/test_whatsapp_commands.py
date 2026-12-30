@@ -11,9 +11,10 @@ def routes(monkeypatch):
     for name in ("_open_whatsapp_web", "_open_whatsapp_desktop_via_scheme",
                  "_search_whatsapp_desktop_contact", "_auto_send_with_pyautogui"):
         calls[name] = Mock(return_value=(True,"mock"))
-        monkeypatch.setattr(whatsapp, name, calls[name])
+        monkeypatch.setattr(whatsapp, name, calls[name], raising=False)
     monkeypatch.setattr(whatsapp, "_contact_candidates", lambda: [
         {"display_name":"Annem","value":"905551112233"}])
+    monkeypatch.setattr(whatsapp,"_internet_available",lambda:True)
     return calls
 
 
@@ -48,3 +49,11 @@ def test_no_send_when_offline(routes,monkeypatch):
     whatsapp.send_whatsapp_message(message=".", recipient_name="Annem", send_now=True)
     routes["_open_whatsapp_desktop_via_scheme"].assert_not_called()
     routes["_auto_send_with_pyautogui"].assert_not_called()
+
+@pytest.mark.parametrize("target",["web","desktop"])
+def test_force_send_request_is_draft_only(routes,target):
+    result=whatsapp.send_whatsapp_message(message="test",recipient_name="Annem",send_now=True,app_target=target)
+    assert "taslağı" in result
+    routes["_auto_send_with_pyautogui"].assert_not_called()
+    route="_open_whatsapp_web" if target=="web" else "_open_whatsapp_desktop_via_scheme"
+    routes[route].assert_called_once_with("905551112233","test",fill_text=True)

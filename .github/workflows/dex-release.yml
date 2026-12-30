@@ -1,0 +1,68 @@
+name: Dex Windows
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: dex-windows-release
+  cancel-in-progress: false
+env:
+  DEX_VERSION: 1.1.${{ github.run_number }}
+jobs:
+  build:
+    if: github.repository == 'AhmetDedee/Dex-Assistant' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m pytest tests/test_updates.py -q
+      - run: python build_public.py --ci
+      - run: python release_ci.py
+      - name: Kurulumu doğrula
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "$PWD\Yayin\Dex-Setup.exe" -ArgumentList '--test' -PassThru -Wait -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { throw 'Setup test failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dex-windows
+          path: |
+            Yayin/Dex-Setup.exe
+            Yayin/release.md
+          retention-days: 2
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dex-windows
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs')
+            const repo = context.repo
+            const version = process.env.DEX_VERSION
+            const tag = 'dex-' + version
+            const name = 'Dex-Setup.exe'
+            const body = fs.readFileSync('release.md','utf8')
+            const data = fs.readFileSync(name)
+            const {data: draft} = await github.rest.repos.createRelease({
+              ...repo, tag_name:tag, name:'Dex '+version, target_commitish:context.sha, draft:true, body
+            })
+            const release_id = draft.id
+            const asset = await github.rest.repos.uploadReleaseAsset({
+              ...repo, release_id, name, data, headers:{'content-type':'application/octet-stream','content-length':data.length}
+            })
+            const hash = require('node:crypto').createHash('sha256').update(data).digest('hex')
+            if (asset.data.digest !== 'sha256:'+hash) throw Error('Paket doğrulanamadı')
+            await github.rest.repos.updateRelease({...repo,release_id,draft:false,make_latest:'true'})

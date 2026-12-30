@@ -18,6 +18,7 @@
 !/memory/memory_manager.py
 /core/*
 !/core/prompt.txt
+!/core/VOSK-LICENSE.txt
 /mobile/*
 !/mobile/android-direct/
 !/mobile/assets/
@@ -28,8 +29,15 @@
 /mobile/assets/*
 !/mobile/assets/icon.png
 /tests/*
+!/tests/conftest.py
 !/tests/test_*.py
 !/Dex-Setup.exe
 !/kurulum/
 /kurulum/*
 !/kurulum/dex.[0-9][0-9][0-9]
+!/release_notes.json
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/dex-release.yml

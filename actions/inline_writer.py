@@ -66,14 +66,26 @@ def read_line(window, expected=None, code=None):
     try:
         check_target(window)
         pyperclip.copy("")
-        pyautogui.hotkey("ctrl", "c", _pause=False)
-        deadline = time.monotonic() + 1
-        while not temporary:
-            temporary = pyperclip.paste()
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Satır okunamadı. İmleci komutun sonuna getirin.")
-            time.sleep(0.015)
+        # Slow editors can miss the first Ctrl+C. Retry the same selection
+        # once, without extending the selection or switching windows.
+        for _ in range(2):
+            check_target(window)
+            pyautogui.hotkey("ctrl", "c", _pause=False)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
+                try:
+                    temporary = pyperclip.paste()
+                except pyperclip.PyperclipException:
+                    continue
+                if temporary:
+                    break
+            if temporary:
+                break
         check_target(window)
+        if not temporary:
+            navigate("end")
+            raise RuntimeError("Satır okunamadı. Komutu tek satıra çift tırnakla yazıp imleci sonuna getir.")
         if expected is None or temporary != expected:
             navigate("end")
             if expected is not None:

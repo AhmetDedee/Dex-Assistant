@@ -10,7 +10,39 @@ Windows için Türkçe sesli masaüstü asistanı. Uygulama açar, kod üretir, 
 
 Tam kurulum varsayılan olarak tüm bileşenleri seçer. İlk kurulumda internet, WinGet ve birkaç GB boş alan gerekir. Windows uygulama kurulumu ve mikrofon için izin isteyebilir. Android uygulamasını daha sonra bilgisayarda F8 ile açılan panelden indirebilirsin.
 
-Anahtarın yoksa **Anahtarsız yerel mod** seçeneğini kullan. Ayarlar’dan anahtarını değiştirebilirsin. Gemini erişimi model kullanılabilirliğine ve kotana bağlıdır. Kullanım ücretli olabilir.
+Anahtarın yoksa **Anahtarsız yerel mod** seçeneğini kullan. Ayarlar’dan anahtarını değiştirebilirsin. Gemini erişimi model kullanılabilirliğine ve projenin kotasına bağlıdır. Kullanım ücretli olabilir.
+
+Türkçe dinleme modeli kurulum paketine dahildir. Ek Türkçe konuşma sesini ve serbest yerel sohbet için Ollama ile Qwen’i kurulumda seçebilirsin. Paket [Vosk Türkçe modelini](https://alphacephei.com/vosk/models) (vosk-model-small-tr-0.3) [Apache 2.0 lisansıyla](core/VOSK-LICENSE.txt) içerir.
+
+Google proje için ücretsiz erişimi reddederse Dex yerel sohbete geçer. [AI Studio proje erişimini](https://aistudio.google.com/rate-limit) kontrol et. Erişim açıldıktan sonra anahtarı Ayarlar bölümünde yeniden kaydet. Dex faturalandırmayı etkinleştirmez.
+
+## Güncelleme merkezi
+
+Önceki Dex sürümleri bildirim alamaz. Dex’i kapatıp [en son Windows paketini](https://github.com/AhmetDedee/Dex-Assistant/releases/latest) bir kez kur. Önceden yüklediğin isteğe bağlı bileşenlerin işaretini kaldırabilirsin.
+
+Dex otomatik modda açılırken GitHub’dan son sürümü sorgular. Yerel modda sorgu yapılmaz. Ayarlar → Güncellemeler ile tekrar kontrol edebilirsin.
+
+- **Güncelle** paketi indirir, GitHub’ın verdiği SHA-256 özetiyle doğrular, Dex’i kapatıp kurulumu sınar ve yeniden açar. Ayarlar, anahtarlar, kayıtlar ve yerel modeller korunur. Kurulum testi başarısız olursa eski uygulama dosyaları geri yüklenir.
+- **Reddet** yalnızca duyurulan sürümü gizler. **Daha sonra** bir sonraki açılışta tekrar hatırlatır.
+- **Kod değişiklikleri** son yayımdan beri değişen kaynak kodu gösterir. Uzun değişiklikler için karşılaştırma adresi sekmenin sonundadır. Kaynaktan çalışan Dex indirme sayfasını açar.
+
+### Yeni Windows sürümü yayımlama
+
+GitHub Actions açıksa main dalına her push işleminde **Dex Windows** iş akışı Windows paketini üretir, sınar ve başarılı olursa dex-1.1.N etiketiyle yayımlar. N iş akışının çalıştırma numarasıdır. Birden fazla commit aynı gönderimde tek duyuruda toplanır. **Actions → Dex Windows** bölümünden sonucu kontrol edebilirsin.
+
+Commit başlıklarını kullanıcıya yönelik yaz. Ayrıntılı yama notları için release_notes.json dosyasındaki notes alanını değiştir. Sürüm numarasını iş akışı üretir. Özel verileri commit mesajlarına, kaynak koda veya yama notlarına koyma. Kod farkı herkese açık geçmişten alınır.
+
+İş akışı yalnızca Windows uygulamasını derler. Android imzalama anahtarı gerekmez, kurulum klasöründeki mevcut APK korunur. Dağıtımda **Releases** sayfasındaki tek dosyalık **Dex-Setup.exe** paketini paylaş. Depo kökündeki kurulum dosyaları başlangıç paketidir. Paket özeti bağımsız yayıncı imzası sağlamaz. GitHub hesabını ve main dalını koru.
+
+## Bağlantı ve komutlar
+
+Ayarlar bölümünde Gemini anahtarını kaydettiğinde Dex otomatik moda geçer. Anahtar Windows kullanıcı hesabına bağlı olarak saklanır. Her kullanıcı kendi anahtarını girmelidir. Yetki, kota, ağ ve model erişimi sorunlarında ekrandaki açıklamayı kontrol et. Anahtarını hata raporlarında paylaşma.
+
+“Dex kapan” veya “Dex kendini kapat” yalnızca Dex uygulamasını kapatır. Sesli komut tamamlanmadan kapatma yapılmaz. Belirsiz bir kapatma isteğini yerelde kontrol etmek için çevrimiçi ses akışının en fazla son üç saniyesi geçici olarak bellekte tutulur. Bu bölüm diske yazılmaz. “Dex gizlen” ve “Dex görün” pencereyi yönetir. WhatsApp aracı yalnızca taslak açar. Alıcıyı ve metni kontrol ettikten sonra gönderimi kendin yap.
+
+### İlk komutta bağlantı kesilirse
+
+Ayarlar → Günlük bölümünde bağlantı ve ses çıkışı ile ilgili kayıtları kontrol et. Geçici bir kopmada Dex otomatik yeniden bağlanır. Önceki komutu tekrar çalıştırmaz. Bağlantı geldikten sonra işlemin gerçekleşip gerçekleşmediğini kontrol et. Kota ve erişim hatalarında API anahtarının bağlı olduğu projeyi kontrol et.
 
 ## Ek özellikler
 

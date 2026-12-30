@@ -36,6 +36,7 @@ try:
 except ImportError:
     pytesseract = None
 
+from actions.shutdown import is_dex_shutdown
 from app_config import load_app_config, save_app_config
 from app_paths import APP_DIR
 from actions.weather import weather_card
@@ -1148,6 +1149,7 @@ class DexUI:
         panel = self._settings_panel = tk.Frame(self.root, bg="#081719",
                                                 highlightbackground="#265052", highlightthickness=1)
         self._pref_label(panel, "Ayarlar", 22, "#e5f7f6", True).place(x=18,y=13)
+        self._pref_button(panel,"Güncellemeler",lambda:self.updates.check(True)).place(relx=1,x=-204,y=13,width=140,height=32)
         self._pref_button(panel,"×",self._toggle_settings_panel).place(relx=1,x=-54,y=13,width=36,height=32)
         self._pages = {}
         self._tabs = {}
@@ -2164,7 +2166,7 @@ class DexUI:
         text = self._input_var.get().strip()
         if not text:
             return
-        if self.paused:
+        if self.paused and not is_dex_shutdown(text):
             self.write_log("SYS: Dex duraklatılmış durumda. Devam etmek için pause'u kapat.")
             return
         self._input_var.set("")
@@ -2272,7 +2274,7 @@ class DexUI:
         if tl.startswith("siz:") or tl.startswith("you:"):
             self.mark_user_activity(True)
             self.set_state("THINKING")
-        elif tl.startswith("err:") or "error" in tl:
+        elif tl.startswith(("err:", "error:")):
             self.set_state("ERROR")
             self.write_debug(text, level="ERROR")
         if not self.is_typing:
@@ -2287,7 +2289,7 @@ class DexUI:
         tl   = text.lower()
         if   tl.startswith("siz:") or tl.startswith("you:"):   tag = "you"
         elif tl.startswith("dex:") or tl.startswith("ai:"): tag = "ai"
-        elif tl.startswith("err:") or "error" in tl:           tag = "err"
+        elif tl.startswith(("err:", "error:")):           tag = "err"
         else:                                                    tag = "sys"
         self.log_text.configure(state="normal")
         self._type_char(text, 0, tag)
@@ -2880,18 +2882,25 @@ class DexUI:
         key = self.api_entry.get().strip() if self.api_entry else ""
         youtube_key = self.youtube_api_entry.get().strip() if self.youtube_api_entry else ""
         youtube_handle = self.youtube_handle_entry.get().strip() if self.youtube_handle_entry else ""
-        save_app_config(
-            {
-                "gemini_api_key": key,
-                "youtube_api_key": youtube_key,
-                "youtube_channel_handle": youtube_handle,
-                "voice": self._current_voice,
-            }
-        )
+        from app_config import clean_gemini_key
+        from tkinter import messagebox
+        try:
+            key = clean_gemini_key(key)
+            save_app_config({"gemini_api_key":key, "youtube_api_key":youtube_key,
+                             "youtube_channel_handle":youtube_handle, "voice":self._current_voice,
+                             "local_only":not bool(key)})
+        except ValueError as error:
+            messagebox.showwarning("Dex",str(error),parent=self.root)
+            return
+        except Exception:
+            messagebox.showerror("Dex","Ayar kaydedilemedi. Klasörün yazma iznini kontrol et.",parent=self.root)
+            return
+        self.local_only = not bool(key)
+        self._draw_settings_button()
         self._close_setup_ui()
         if self.on_mode_change:
             self.on_mode_change()
         self._refresh_settings_status()
-        self.write_log("SYS: API ayarları güncellendi.")
+        self.write_log("SYS: Otomatik mod seçildi. Gemini bağlantısı deneniyor." if key else "SYS: API ayarları güncellendi.")
         if not key:
             self.write_log("SYS: Gemini anahtarı olmadan yerel mod kullanılacak.")

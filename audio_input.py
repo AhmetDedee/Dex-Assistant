@@ -183,3 +183,45 @@ class MicrophoneGain:
         if self.gain == 1:
             return pcm, peak
         return struct.pack(f"<{len(samples)}h", *(int(x*self.gain) for x in samples)), peak
+
+
+def matching_endpoints(audio, selected, capability):
+    """Prefer another Windows host API for the same named device only."""
+    name = str(selected.get("name", "")).casefold().strip()
+    if not name:
+        return
+    for i in range(audio.get_device_count()):
+        try:
+            info = audio.get_device_info_by_index(i)
+        except (OSError, ValueError):
+            continue
+        if (info.get("hostApi") != selected.get("hostApi")
+                and info.get(capability, 0) and str(info.get("name","")).casefold().strip() == name):
+            yield i, info
+
+
+def open_capture(audio, device, fmt, frames_for_rate, *, prefer_native=False):
+    def start(index, rate, channels):
+        params = dict(format=fmt, channels=channels, rate=rate, input=True,
+                      frames_per_buffer=frames_for_rate(rate))
+        if index is not None:
+            params["input_device_index"] = index
+        return audio.open(**params), rate, channels
+
+    if not prefer_native:
+        try:
+            return start(device.index, device.sample_rate, device.channels)
+        except (OSError, ValueError):
+            pass
+    info = (audio.get_default_input_device_info() if device.index is None else
+            audio.get_device_info_by_index(device.index))
+    last_error = None
+    for index, endpoint in [(int(info["index"]), info), *matching_endpoints(audio, info, "maxInputChannels")]:
+        rate = round(endpoint["defaultSampleRate"])
+        channels = min(2, int(endpoint["maxInputChannels"]))
+        for count in dict.fromkeys((channels, 1)):
+            try:
+                return start(index, rate, count)
+            except (OSError, ValueError) as exc:
+                last_error = exc
+    raise last_error

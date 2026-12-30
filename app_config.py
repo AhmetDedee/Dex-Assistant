@@ -81,3 +81,12 @@ def get_app_config_value(key: str, default=None):
 def has_gemini_api_key() -> bool:
     value = str(get_app_config_value("gemini_api_key", "") or "").strip()
     return bool(value)
+
+
+def clean_gemini_key(value):
+    key = str(value or "").strip().strip("\ufeff\u200b").strip()
+    if len(key)>1 and key[0] in ("'", '"') and key[-1]==key[0]:
+        key = key[1:-1].strip()
+    if key and (len(key)<16 or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key)):
+        raise ValueError("Gemini anahtarını boşluk olmadan, yalnızca anahtar metni olarak gir.")
+    return key

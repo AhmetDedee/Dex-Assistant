@@ -33,10 +33,10 @@ def test_session_date(monkeypatch,key):
     assert "16.12.2026" in summary and "08:03" in summary and "1 uygulama" in summary
 
 
-def test_settings_tabs_and_escape(monkeypatch):
+def test_settings_tabs_and_escape(monkeypatch, tk_session):
     import tkinter as tk
     import ui
-    root=tk.Tk()
+    root=tk.Toplevel(tk_session)
     root.withdraw()
     try:
         monkeypatch.setattr(ui,"load_app_config",lambda:{})

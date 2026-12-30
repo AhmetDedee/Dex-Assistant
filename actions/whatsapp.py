@@ -1,5 +1,5 @@
 """
-WhatsApp mesaj gönderme — Windows için WhatsApp Desktop URI scheme veya Web.
+WhatsApp mesaj taslağı — Windows için WhatsApp Desktop URI scheme veya Web.
 """
 
 from __future__ import annotations
@@ -8,34 +8,16 @@ import ctypes
 import json
 import os
 import re
-import subprocess
-import time
 import unicodedata
 import urllib.parse
 import webbrowser
 from pathlib import Path
 
-import psutil
 from app_paths import APP_DIR
 from memory.memory_manager import load_memory, update_memory
 
-try:
-    import pyperclip
-    HAS_PYPERCLIP = True
-except ImportError:
-    HAS_PYPERCLIP = False
-
-try:
-    import pyautogui
-    HAS_PYAUTOGUI = True
-except ImportError:
-    HAS_PYAUTOGUI = False
-
-
-AUTO_SEND_DELAY_SECONDS = 7.0
 BASE_DIR = APP_DIR
 PHONEBOOK_FILE = BASE_DIR / "memory" / "phone_book.json"
-PREFERRED_BROWSERS = ["chrome", "msedge", "firefox"]
 
 
 def _normalize_phone(phone_number: str) -> str:
@@ -147,6 +129,10 @@ def _find_contact(recipient_name: str) -> dict | None:
 
         for name in names:
             score = _match_score(needle, name)
+            if score < 270:
+                continue
+            if score == best_score and best_match != entry:
+                best_match = None
             if score > best_score:
                 best_score = score
                 best_match = entry
@@ -185,18 +171,6 @@ def save_whatsapp_contact(display_name: str, phone_number: str, aliases: str = "
     return f"{display_name.strip()} WhatsApp kişilerine kaydedildi."
 
 
-def _copy_to_clipboard(text: str) -> None:
-    if HAS_PYPERCLIP:
-        pyperclip.copy(text)
-        return
-    # PowerShell fallback
-    safe = text.replace("'", "`'")
-    subprocess.run(
-        ["powershell", "-Command", f"Set-Clipboard -Value '{safe}'"],
-        check=True, timeout=5,
-    )
-
-
 def _open_url(url: str) -> None:
     webbrowser.open(url)
 
@@ -214,130 +188,6 @@ def _open_whatsapp_desktop_via_scheme(phone_number: str, message: str, fill_text
     except Exception as exc:
         return False, f"WhatsApp Desktop açılamadı: {exc}"
     return True, "WhatsApp Desktop sohbeti açıldı."
-
-
-def _activate_whatsapp_window() -> bool:
-    if not HAS_PYAUTOGUI:
-        return False
-    if not hasattr(pyautogui, "getWindowsWithTitle"):
-        return False
-    try:
-        windows = pyautogui.getWindowsWithTitle("WhatsApp")
-        if windows:
-            window = windows[0]
-            window.activate()
-            time.sleep(0.5)
-            if all(hasattr(window, attr) for attr in ("left", "top", "width", "height")):
-                try:
-                    x = window.left + window.width // 2
-                    y = window.top + window.height - 80
-                    pyautogui.click(x, y)
-                    time.sleep(0.2)
-                except Exception:
-                    pass
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _get_whatsapp_desktop_window():
-    if not HAS_PYAUTOGUI or os.name != "nt":
-        return None
-    try:
-        for window in pyautogui.getWindowsWithTitle("WhatsApp"):
-            hwnd = getattr(window, "_hWnd", None)
-            if not hwnd:
-                continue
-            process_id = ctypes.c_ulong()
-            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
-            process_name = psutil.Process(process_id.value).name().casefold()
-            if process_name.startswith("whatsapp"):
-                return window
-    except Exception:
-        pass
-    return None
-
-
-def _focus_message_composer(window) -> bool:
-    if not all(hasattr(window, attr) for attr in ("left", "top", "width", "height")):
-        return False
-    try:
-        window.activate()
-        time.sleep(0.5)
-        x = window.left + window.width // 2
-        y = window.top + window.height - 80
-        pyautogui.click(x, y)
-        time.sleep(0.2)
-        return True
-    except Exception:
-        return False
-
-
-def _search_whatsapp_desktop_contact(
-    recipient_name: str,
-    message: str,
-    send_now: bool,
-) -> tuple[bool, str]:
-    if not HAS_PYAUTOGUI:
-        return False, "Kişi rehberde bulunamadı; WhatsApp araması için pyautogui gerekli."
-    if os.name != "nt":
-        return False, "Kayıtlı olmayan kişiyi otomatik aramak için WhatsApp Desktop gerekli."
-
-    try:
-        window = _get_whatsapp_desktop_window()
-        if not window:
-            os.startfile("whatsapp://")
-            time.sleep(AUTO_SEND_DELAY_SECONDS)
-            window = _get_whatsapp_desktop_window()
-        if not window:
-            return False, "WhatsApp Desktop penceresi bulunamadı; kişi araması yapılamadı."
-
-        window.activate()
-        time.sleep(0.5)
-        pyautogui.hotkey("ctrl", "n")
-        time.sleep(0.8)
-        _copy_to_clipboard(recipient_name)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(1.5)
-        pyautogui.press("down")
-        pyautogui.press("enter")
-        time.sleep(1.5)
-
-        if message and message.strip():
-            if not _focus_message_composer(window):
-                return False, "WhatsApp araması açıldı ancak mesaj alanına odaklanılamadı."
-            _copy_to_clipboard(message.strip())
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.2)
-            if send_now:
-                pyautogui.press("enter")
-
-        action = "gönderildi" if send_now and message.strip() else "sohbete yazıldı"
-        return True, f"WhatsApp aramasında '{recipient_name}' için en yakın sonuç {action}."
-    except Exception as exc:
-        return False, f"WhatsApp kişi araması başarısız: {exc}"
-
-
-def _auto_send_with_pyautogui(message: str = "") -> tuple[bool, str]:
-    if not HAS_PYAUTOGUI:
-        return False, "pyautogui kurulu değil — otomatik gönderim yapılamadı."
-    try:
-        time.sleep(AUTO_SEND_DELAY_SECONDS)
-        if not _activate_whatsapp_window():
-            return False, "WhatsApp penceresi etkinleştirilemedi; güvenlik için gönderim durduruldu."
-        if message and message.strip():
-            if HAS_PYPERCLIP:
-                pyperclip.copy(message)
-                time.sleep(0.3)
-                pyautogui.hotkey("ctrl", "v")
-            else:
-                pyautogui.typewrite(message, interval=0.02)
-                time.sleep(0.2)
-        pyautogui.press("enter")
-        return True, "ok"
-    except Exception as exc:
-        return False, str(exc)
 
 
 def _open_whatsapp_web(phone_number: str, message: str, fill_text: bool = True) -> tuple[bool, str]:
@@ -385,56 +235,29 @@ def send_whatsapp_message(
         contact_source = ""
 
     if not normalized_phone:
-        if resolved_name:
-            found, detail = _search_whatsapp_desktop_contact(
-                resolved_name,
-                message,
-                send_now and bool(message and message.strip()),
-            )
+        return "WhatsApp alıcısı doğrulanamadı. Taslak açılmadı ve gönderim yapılmadı."
+    if not _internet_available():
+        return "İnternet bağlantısı yok. WhatsApp mesajı gönderilmedi."
+    # Legacy callers may still supply send_now. Never automate the Send action.
+    fill = bool(message and message.strip())
+    if app_target in ("auto","desktop"):
+        ok, detail = _open_whatsapp_desktop_via_scheme(normalized_phone, message, fill_text=fill)
+        if not ok and app_target=="desktop":
             return detail
-        return "WhatsApp mesajı için kişi adı veya telefon numarası gerekli."
-
-    has_message = bool(message and message.strip())
-    draft_only = not send_now or not has_message
-    if app_target in {"auto", "desktop"}:
-        desktop_message = message if has_message else ""
-        ok, detail = _open_whatsapp_desktop_via_scheme(
-            normalized_phone,
-            desktop_message,
-            fill_text=has_message,
-        )
-        if ok:
-            source_note = " (rehberden bulundu)" if contact_source == "phone_book" else ""
-            label = resolved_name or f"+{normalized_phone}"
-            if draft_only:
-                return f"WhatsApp Desktop içinde {label}{source_note} için sohbet açıldı. Mesajınızı yazabilirsiniz."
-            ok_send, send_detail = _auto_send_with_pyautogui()
-            if ok_send:
-                return f"WhatsApp Desktop üzerinden {label}{source_note} kişisine mesaj gönderildi."
-            return (
-                f"WhatsApp Desktop sohbeti açıldı ama otomatik gönderim yapılamadı: {send_detail}. "
-                "Enter'a basarak gönderebilirsin."
-            )
-        if app_target == "desktop":
-            return f"WhatsApp Desktop açılırken hata oldu: {detail}"
-
-    ok, detail = _open_whatsapp_web(normalized_phone, message if not draft_only else "", fill_text=not draft_only)
+    else:
+        ok = False
+    if not ok:
+        ok, detail = _open_whatsapp_web(normalized_phone,message,fill_text=fill)
     if not ok:
         return detail
+    return "WhatsApp taslağı açıldı. Alıcıyı ve metni kontrol edip Gönder’e bas." if fill else "WhatsApp sohbeti açıldı."
 
-    source_note = " (rehberden bulundu)" if contact_source == "phone_book" else ""
-    label = resolved_name or f"+{normalized_phone}"
 
-    if draft_only:
-        return (
-            f"WhatsApp Web {label}{source_note} için tarayıcıda açıldı. Mesajınızı yazıp Enter'a basabilirsiniz."
-        )
-
-    ok_send, send_detail = _auto_send_with_pyautogui()
-    if ok_send:
-        return f"WhatsApp Web üzerinden {label}{source_note} kişisine mesaj gönderildi."
-
-    return (
-        "WhatsApp Web açıldı ama otomatik gönderim yapılamadı. "
-        f"{send_detail}. Enter'a basarak gönderebilirsin."
-    )
+def _internet_available():
+    if os.name != "nt":
+        return True
+    try:
+        flags = ctypes.c_ulong()
+        return bool(ctypes.windll.wininet.InternetGetConnectedState(ctypes.byref(flags),0))
+    except (AttributeError, OSError):
+        return False

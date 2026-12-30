@@ -7,22 +7,104 @@ import time
 from google import genai
 
 from actions.local_assistant import LocalChat, recognizer, synthesize, transcribe
-from app_config import get_app_config_value
+from app_config import clean_gemini_key, get_app_config_value
+from audio_input import convert_pcm16_to_live_rate
+
+
+def cause(exc):
+    while isinstance(exc, BaseExceptionGroup):
+        exc = exc.exceptions[0]
+    return exc
+
+
+def free_tier_unavailable(exc):
+    message = " ".join(str(cause(exc)).lower().split())
+    return ("free tier is not available" in message or "free tier is unavailable" in message
+            or "billing must be enabled" in message)
+
+
+def model_unavailable(exc):
+    msg = str(cause(exc)).lower()
+    if free_tier_unavailable(exc) or any(x in msg for x in ("403", "401", "429", "permission", "quota", "api key", "location")):
+        return False
+    return "model" in msg and any(t in msg for t in ("not found", "not supported", "not available", "404", "does not exist"))
 
 
 def explain_error(exc):
-    while isinstance(exc, BaseExceptionGroup):
-        exc = exc.exceptions[0]
-    message = re.sub(r"AIza[\w-]+|(?i:key=)[^&\s]+", "***", str(exc))
-    if "429" in message or "quota" in message.lower():
-        return "Gemini kota sınırına ulaşıldı."
-    if "API_KEY_INVALID" in message or "403" in message:
-        return "Gemini API anahtarını ve erişim izinlerini kontrol edin."
-    return f"{type(exc).__name__}: {message[:180]}"
+    exc = cause(exc)
+    text = str(exc).lower()
+    if free_tier_unavailable(exc):
+        return ("Google bu projeye ücretsiz Gemini erişimi vermiyor. AI Studio’da proje erişimini "
+                "kontrol et. Erişim sağlandığında API ayarlarını yeniden kaydet.")
+    if "client inactivity" in text:
+        return "Oturum boşta kaldığı için kapandı."
+    if "quota" in text or "429" in text or "resource_exhausted" in text:
+        return "Gemini kotası veya hız sınırı doldu. AI Studio’da proje kotasını kontrol et."
+    if any(x in text for x in ("api_key_invalid", "api key not valid", "api key expired", "401")):
+        return "Gemini anahtarı kabul edilmedi. AI Studio anahtarını yeniden kaydet."
+    if "location is not supported" in text:
+        return "Gemini Live bu konumda kullanılamıyor."
+    if "403" in text or "permission_denied" in text or "permission denied" in text:
+        return "Gemini erişimi reddedildi. Projenin Live erişimini ve anahtar kısıtlarını kontrol et."
+    if model_unavailable(exc):
+        return "Bu projede uyumlu Gemini Live modeli bulunamadı."
+    if isinstance(exc, TimeoutError):
+        return "Bağlantı zaman aşımına uğradı. Ağ ve WebSocket erişimini kontrol et."
+    if "certificate" in text or "ssl:" in text:
+        return "Güvenli bağlantı doğrulanamadı. Sistem saatini ve ağ sertifikalarını kontrol et."
+    if "getaddrinfo" in text or "name resolution" in text:
+        return "Sunucu adresi çözülemedi. İnternet ve DNS bağlantısını kontrol et."
+    if "1008" in text:
+        return "Gemini oturumu reddedildi (1008). Live erişimini ve anahtar kısıtlarını kontrol et."
+    if any(code in text for code in ("500","502","503","1011","1006")):
+        return "Gemini bağlantısı geçici olarak kesildi."
+    if "api" in type(exc).__name__.lower() or any(x in text for x in ("key", "aiza", "token", "authorization")):
+        return "Gemini isteği reddedildi. Proje erişimini kontrol et."
+    return f"{type(exc).__name__}: {str(exc)[:160]}"
+
+
+def open_output(audio, fmt, hz):
+    if audio is None:
+        raise OSError("Windows ses çıkışı bulunamadı.")
+    try:
+        return audio.open(format=fmt, channels=1, rate=hz, output=True), hz, 1
+    except (OSError, ValueError):
+        device = audio.get_default_output_device_info()
+        native = round(device["defaultSampleRate"])
+        channels = min(2, int(device["maxOutputChannels"]))
+        try:
+            stream = audio.open(format=fmt, channels=channels, rate=native, output=True)
+            return stream, native, channels
+        except (OSError, ValueError):
+            from audio_input import matching_endpoints
+            for index, info in matching_endpoints(audio, device, "maxOutputChannels"):
+                native = round(info["defaultSampleRate"])
+                channels = min(2, int(info["maxOutputChannels"]))
+                try:
+                    stream = audio.open(format=fmt, channels=channels, rate=native,
+                                        output=True, output_device_index=index)
+                    return stream, native, channels
+                except (OSError, ValueError):
+                    continue
+            raise
+
+
+def output_pcm(data, hz, native, channels):
+    if native != hz:
+        data = convert_pcm16_to_live_rate(data, hz, 1, native)
+    if channels == 2:
+        from array import array
+        samples = array("h", data)
+        stereo = array("h", [0]) * (2 * len(samples))
+        stereo[::2] = stereo[1::2] = samples
+        data = stereo.tobytes()
+    return data
 
 
 class VoiceRuntime:
     def _init_runtime(self):
+        self._recent_audio = bytearray()
+        self.gemini_blocked = False
         self.chat = LocalChat()
         self.playback = asyncio.Queue()
         self.local_lines = asyncio.Queue(maxsize=5)
@@ -55,6 +137,7 @@ class VoiceRuntime:
     async def _speaker(self, audio, fmt):
         stream = None
         rate = None
+        warned = False
         try:
             while True:
                 generation, hz, data = await self.playback.get()
@@ -66,10 +149,9 @@ class VoiceRuntime:
                         if stream:
                             stream.close()
                             stream = None
-                        stream = await asyncio.to_thread(
-                            audio.open, format=fmt, channels=1, rate=hz, output=True
-                        )
+                        stream, native, channels = await asyncio.to_thread(open_output, audio, fmt, hz)
                         rate = hz
+                    data = output_pcm(data, hz, native, channels)
                     self.ui.set_state("SPEAKING")
                     for i in range(0, len(data), 4096):
                         if generation != self.epoch or self._paused:
@@ -77,8 +159,12 @@ class VoiceRuntime:
                         block = data[i:i+4096]
                         await asyncio.to_thread(stream.write, block)
                         self.played_bytes += len(block)
+                        warned = False
                 except Exception as exc:
-                    self.ui.write_log(f"ERR: Hoparlör kullanılamıyor. {explain_error(exc)}")
+                    if not warned:
+                        self.ui.write_log("SYS: Hoparlör açılamadı. Windows ses çıkışını kontrol et. Yazılı yanıtlar açık.")
+                        self.ui.write_debug(f"Ses çıkışı: {explain_error(exc)}")
+                        warned = True
                     self._stop_output()
                     if stream:
                         with contextlib.suppress(Exception):
@@ -87,9 +173,10 @@ class VoiceRuntime:
                 finally:
                     if self.playback.empty():
                         await asyncio.sleep(0.12)
-                        self.playing = False
-                        if not self._paused:
-                            self.ui.set_state("LISTENING")
+                        if self.playback.empty():
+                            self.playing = False
+                            if not self._paused:
+                                self.ui.set_state("LISTENING")
         finally:
             if stream:
                 stream.close()
@@ -105,7 +192,7 @@ class VoiceRuntime:
                 await self._listen_audio()
             except Exception as exc:
                 self._warn_microphone_once(f"SYS: Mikrofon açılamadı. Yazılı sohbet açık. {explain_error(exc)}")
-                await asyncio.sleep(15)
+                await asyncio.sleep(3)
 
     def _queue_local(self, text):
         if self.local_lines.full():
@@ -116,6 +203,7 @@ class VoiceRuntime:
     async def _recognize(self):
         engine = None
         generation = -1
+        warned = False
         while True:
             pcm = await self.local_audio.get()
             if self.session or self._paused or self.ui.muted or self.local_busy or self.playing:
@@ -126,13 +214,17 @@ class VoiceRuntime:
                     generation = self.epoch
                     engine = await asyncio.to_thread(recognizer)
                 text = await asyncio.to_thread(transcribe, engine, pcm)
-                if text and generation == self.epoch and not self._paused and not self.ui.muted:
+                warned = False
+                if text and generation == self.epoch and not self._paused and not self.ui.muted and not self.session:
                     self.ui.mark_user_activity(True)
                     self.ui.write_log(f"Siz: {text}")
-                    if not self._handle_visibility_command(text):
+                    if not self._handle_local_command(text, offline_voice=True):
                         self._queue_local(text)
             except Exception as exc:
-                self.ui.write_log(f"ERR: Yerel ses tanıma kullanılamıyor. {explain_error(exc)}")
+                if not warned:
+                    self.ui.write_log("SYS: Türkçe dinleme modeli açılamadı. Yazılı sohbet açık. Dex kurulumunu yeniden çalıştır.")
+                    self.ui.write_debug(f"Yerel ses: {explain_error(exc)}")
+                    warned = True
                 engine = None
                 await asyncio.sleep(60)
                 while not self.local_audio.empty():
@@ -170,6 +262,7 @@ class VoiceRuntime:
                     self.ui.set_state("LISTENING")
 
     def _set_connection(self, session):
+        self._recent_audio.clear()
         if getattr(self, "_typed_done", None):
             self._typed_done.set()
         self._stop_output()
@@ -184,34 +277,51 @@ class VoiceRuntime:
     async def _cloud(self, key, model):
         client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
         try:
-            async with contextlib.AsyncExitStack() as stack:
-                async with asyncio.timeout(15):
-                    session = await stack.enter_async_context(
-                        client.aio.live.connect(model=model, config=self._build_config())
-                    )
-                while self.local_busy or self.playing or not self.playback.empty():
-                    await asyncio.sleep(0.1)
-                if self.ui.local_only or self.reconfigure.is_set():
-                    return
-                self._set_connection(session)
+            options = tuple(dict.fromkeys((model, "gemini-2.5-flash-native-audio-preview-12-2025",
+                                           "gemini-3.1-flash-live-preview")))
+            for index, candidate in enumerate(options):
                 try:
-                    async with asyncio.TaskGroup() as tasks:
-                        tasks.create_task(self._send_realtime())
-                        tasks.create_task(self._receive_audio())
-                finally:
-                    self._set_connection(None)
+                    async with contextlib.AsyncExitStack() as stack:
+                        async with asyncio.timeout(25):
+                            session = await stack.enter_async_context(
+                                client.aio.live.connect(model=candidate, config=self._build_config()))
+                        while self.local_busy or self.playing or not self.playback.empty():
+                            await asyncio.sleep(0.1)
+                        if self.ui.local_only or self.reconfigure.is_set():
+                            return
+                        self._set_connection(session)
+                        self.ui.write_debug(f"Gemini Live modeli: {candidate}")
+                        try:
+                            async with asyncio.TaskGroup() as tasks:
+                                tasks.create_task(self._send_realtime())
+                                tasks.create_task(self._receive_audio())
+                        finally:
+                            self._set_connection(None)
+                    return
+                except Exception as exc:
+                    # Some servers accept setup and reject the model on the first turn.
+                    if not model_unavailable(exc) or index == len(options) - 1:
+                        raise
+                    self.ui.write_log("SYS: Model bu hesapta kullanılamıyor. Diğer Live modeli deneniyor.")
         finally:
             await client.aio.aclose()
             client.close()
 
     async def _connections(self, model):
-        delay = 15
+        delay = 2
         last_error = ""
         if self.ui.local_only or not get_app_config_value("gemini_api_key", ""):
             self.ui.set_online(False)
         while True:
             self.reconfigure.clear()
-            key = str(get_app_config_value("gemini_api_key", "") or "").strip()
+            self.gemini_blocked = False
+            try:
+                key = clean_gemini_key(get_app_config_value("gemini_api_key", ""))
+            except ValueError as exc:
+                self.ui.write_log("SYS: " + str(exc))
+                key = ""
+            if not key and not self.ui.local_only:
+                self.ui.write_log("SYS: Gemini anahtarı okunamadı. Ayarlar bölümünden kendi anahtarını kaydet.")
             if self.ui.local_only or not key:
                 await self.reconfigure.wait()
                 continue
@@ -225,14 +335,31 @@ class VoiceRuntime:
                     task.cancel()
                 error, _ = await asyncio.gather(cloud, change, return_exceptions=True)
             if self.reconfigure.is_set():
-                delay = 15
+                delay = 2
+                last_error = ""
                 continue
             if time.monotonic() - start > 60:
-                delay = 15
+                delay = 2
                 last_error = ""
             reason = explain_error(error) if error else "Oturum kapandı."
+            if error and free_tier_unavailable(error):
+                # Access is a project decision. Do not retry or activate billing.
+                self.gemini_blocked = True
+                self.ui.write_debug("Gemini Live 1008 · Ücretsiz proje erişimi kapalı.")
+                self.ui.write_log(f"SYS: {reason} Yerel sohbet açık.")
+                await self.reconfigure.wait()
+                delay = 2
+                last_error = ""
+                continue
+            raw = str(cause(error)).lower() if error else ""
+            if any(t in raw for t in ("api_key_invalid", "api key not valid", "401", "403", "permission_denied", "quota", "429")):
+                delay = max(delay, 60)
             if reason != last_error:
-                self.ui.write_log(f"SYS: Gemini kullanılamıyor. Yerel mod etkin. {reason}")
+                self.ui.write_debug(f"Live bağlantısı: {reason}")
+                if "client inactivity" in raw:
+                    self.ui.write_log("SYS: Boşta kalan oturum yenileniyor.")
+                else:
+                    self.ui.write_log(f"SYS: Yerel mod etkin. {reason} {delay} sn sonra yeniden denenecek.")
                 last_error = reason
             try:
                 await asyncio.wait_for(self.reconfigure.wait(), delay)

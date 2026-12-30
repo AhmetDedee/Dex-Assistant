@@ -15,7 +15,7 @@ class Setup : Form {
     static string Target = Path.Combine(Local, "Programs", "Dex");
     static string Exe { get { return Path.Combine(Target, "Dex.exe"); } }
     Label status = new Label { Width=455, Height=55, Text="Windows için kişisel asistanını kur. İlk açılışta Gemini anahtarını girebilir veya yerel modu seçebilirsin." };
-    CheckBox voice = Option("Türkçe yerel ses paketlerini indir", true);
+    CheckBox voice = Option("Türkçe konuşma sesini indir (dinleme pakete dahil)", true);
     CheckBox chat = Option("Yerel sohbet • Ollama ve Qwen 3 (1 GB üzeri)", true);
     CheckBox phone = Option("Telefon kumandası • Tailscale", true);
     CheckBox ocr = Option("Ekran metni tanıma • Tesseract", true);
@@ -122,7 +122,7 @@ class Setup : Form {
             await Task.Run((Action)Extract);
             if(!await Task.Run(()=>Run(Exe,"--self-test"))) throw new Exception("Dex başlangıç testi başarısız oldu.");
             if(voice.Checked) {
-                status.Text="Türkçe konuşma ve dinleme modelleri indiriliyor…";
+                status.Text="Türkçe konuşma sesi indiriliyor…";
                 if(!await Task.Run(()=>Run(Exe,"--install-voice") || Run(Exe,"--install-voice")))
                     failed.Add("Türkçe ses");
             }
@@ -156,7 +156,77 @@ class Setup : Form {
             go.Enabled=voice.Enabled=chat.Enabled=phone.Enabled=ocr.Enabled=shortcut.Enabled=true;
         }
     }
+    static void MoveEntry(string src,string dest) {
+        Directory.CreateDirectory(Path.GetDirectoryName(dest));
+        if(Directory.Exists(src)) Directory.Move(src,dest);
+        else File.Move(src,dest);
+    }
+
+    static int Upgrade(int pid,bool test) {
+        string original=Target;
+        string stage=original+".stage-"+Guid.NewGuid().ToString("N");
+        string backup=original+".backup-"+Guid.NewGuid().ToString("N");
+        var old=new Stack<string>();
+        var added=new Stack<string>();
+        try {
+            if(!test) {
+                try {
+                    using(var proc=Process.GetProcessById(pid)) {
+                        if(!proc.WaitForExit(30000)) {
+                            MessageBox.Show("Dex kapanmadı. Güncellemeyi yeniden deneyin.","Dex");
+                            return 1;
+                        }
+                    }
+                } catch(ArgumentException) { }
+            }
+            if(!File.Exists(Exe)) throw new IOException("Dex kurulu değil.");
+            Target=stage;
+            Extract();
+            if(!Run(Exe,"--self-test")) throw new IOException("Paket başlangıç testini geçemedi.");
+            Target=original;
+            foreach(string entry in new[]{"_internal","Dex.apk",@"core\prompt.txt","Dex.exe"}) {
+                string dest=Path.Combine(original,entry);
+                if(File.Exists(dest)||Directory.Exists(dest)) {
+                    MoveEntry(dest,Path.Combine(backup,entry));
+                    old.Push(entry);
+                }
+                MoveEntry(Path.Combine(stage,entry),dest);
+                added.Push(entry);
+            }
+            if(!Run(Exe,"--self-test")) throw new IOException("Yeni sürüm başlangıç testini geçemedi.");
+            if(!test) Process.Start(new ProcessStartInfo(Exe){WorkingDirectory=Target});
+            try {Directory.Delete(backup,true);} catch(IOException){} catch(UnauthorizedAccessException){}
+            return 0;
+        } catch(Exception ex) {
+            Target=original;
+            try {
+                foreach(string item in added)
+                    MoveEntry(Path.Combine(original,item),Path.Combine(stage,item));
+                foreach(string item in old)
+                    MoveEntry(Path.Combine(backup,item),Path.Combine(original,item));
+                if(!test) {
+                    MessageBox.Show("Güncelleme kurulamadı. Mevcut sürüm korundu. " + ex.Message,"Dex");
+                    if(File.Exists(Exe)) Process.Start(new ProcessStartInfo(Exe){WorkingDirectory=Target});
+                }
+            } catch(Exception restore) {
+                if(!test) MessageBox.Show("Kurtarma klasörü: " + backup + Environment.NewLine + restore.Message,"Dex");
+                return 3;
+            }
+            return 2;
+        } finally {
+            Target=original;
+            try { if(Directory.Exists(stage)) Directory.Delete(stage,true); } catch(IOException){} catch(UnauthorizedAccessException){}
+        }
+    }
+
     [STAThread] static int Main(string[] args) {
+        int pid;
+        if(args.Length==2 && args[0]=="--update" && Int32.TryParse(args[1],out pid) && pid>0)
+            return Upgrade(pid,false);
+        if(args.Length==1 && args[0]=="--test-update") {
+            Target=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"install-test");
+            return Upgrade(0,true);
+        }
         if(args.Length==1 && args[0]=="--test") {
             Target=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"install-test");
             Extract(); return Run(Exe,"--self-test")?0:1;

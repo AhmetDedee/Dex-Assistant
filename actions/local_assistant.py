@@ -2,9 +2,9 @@
 import datetime
 import json
 import os
+import shutil
 from pathlib import Path
 import re
-import shutil
 import threading
 import subprocess
 import time
@@ -25,19 +25,38 @@ VOICE = "tr_TR-dfki-medium.onnx"
 CHAT = "qwen3:1.7b"
 
 
+BUNDLED_ASR = APP_DIR / "_internal" / "speech" / ASR
+
+
+def model_path(path):
+    # Prefer an ASCII relative name for Vosk on Unicode Windows profiles.
+    path = path.resolve()
+    if os.name != "nt" or str(path).isascii():
+        return str(path)
+    try:
+        relative = os.path.relpath(path)
+        if relative.isascii():
+            return relative
+    except ValueError:
+        pass
+    import ctypes
+    short = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), short, len(short))
+    return short.value if 0 < size < len(short) else str(path)
+
+
 @lru_cache(maxsize=1)
 def speech_model():
     import vosk
     vosk.SetLogLevel(-1)
-    path = MODELS / ASR
-    # The Windows Vosk DLL opens paths with narrow character APIs.
-    if not str(path).isascii():
-        cache = Path(os.environ["LOCALAPPDATA"]) / "Dex" / ASR
-        if not (cache / ".ready").exists():
-            shutil.copytree(path, cache, dirs_exist_ok=True)
-            (cache / ".ready").touch()
-        path = cache
-    return vosk.Model(str(path))
+    for path in (BUNDLED_ASR, MODELS / ASR):
+        if not (path / "final.mdl").is_file():
+            continue
+        try:
+            return vosk.Model(model_path(path))
+        except Exception:
+            continue
+    raise RuntimeError("Türkçe dinleme modeli yüklenemedi. Güncel Dex kurulumunu yeniden çalıştır.")
 
 
 def recognizer():
@@ -64,6 +83,8 @@ def synthesize(text):
 
 def local_action(text):
     normalized = text.lower().replace("i\u0307", "i").strip(" .!?")
+    if normalized in ("dex", "deks"):
+        return "Buradayım, seni dinliyorum."
     normalized = re.sub(r"^(?:dex|deks)\s+", "", normalized)
     if re.search(r"\b(hava durumu|namaz|ezan|haberler|döviz|borsa|internet|youtube|whatsapp|google|web|trafik|kur fiyatı)\b", normalized):
         return "Yerel moddayım. Güncel internet verilerine erişemiyorum."

@@ -14,9 +14,9 @@ src = ROOT / "build/public-src"
 src.mkdir(parents=True, exist_ok=True)
 patterns = """app_config.py app_paths.py audio_input.py autostart.py
 dex_startup.py main.py onboarding.py phone_desktop.py phone_panel.py setup_models.py ui.py
-voice_runtime.py wakeup_listener.py actions/*.py core/prompt.txt memory/*.py
+voice_runtime.py wakeup_listener.py updates.py update_ui.py release_notes.json actions/*.py core/prompt.txt core/VOSK-LICENSE.txt memory/*.py
 mobile/android-direct/*.java mobile/android-direct/AndroidManifest.xml mobile/android-direct/build.py
-mobile/assets/icon.png Dex.spec requirements.txt .gitignore build_public.py Setup.cs README.md tests/test_*.py""".split()
+mobile/assets/icon.png release_ci.py .github/workflows/dex-release.yml Dex.spec requirements.txt .gitignore build_public.py Setup.cs README.md tests/conftest.py tests/test_*.py""".split()
 files = [p.relative_to(ROOT) for pattern in patterns for p in ROOT.glob(pattern)]
 with zipfile.ZipFile(out / "Dex-Source.zip", "w", zipfile.ZIP_DEFLATED) as archive:
     for p in files:
@@ -44,16 +44,45 @@ if "--source" in sys.argv:
     sys.exit()
 def run(*args):
     subprocess.run(args, cwd=src, check=True)
+if "--ci" in sys.argv:
+    from updates import VERSION,version
+    value = os.environ["DEX_VERSION"]
+    if version(value) <= version(VERSION):
+        raise ValueError("CI sürüm numarası geçersiz")
+    module = src/"updates.py"
+    data = module.read_text("utf8")
+    needle = f'VERSION = "{VERSION}"'
+    assert data.count(needle)==1
+    module.write_text(data.replace(needle, f'VERSION = "{value}"'),encoding="utf8")
 if "--package" not in sys.argv:
-    run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--log-level", "WARN", "Dex.spec")
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=ROOT/"build", prefix="pyinstaller-") as work:
+        run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--log-level", "WARN", "--workpath", work, "Dex.spec")
 
 app = src / "dist/Dex"
-if "--package" not in sys.argv:
+if "--ci" in sys.argv:
+    # Carry forward the signed Android app without putting signing credentials on CI.
+    previous=ROOT/"build/previous.zip"
+    with previous.open("wb") as stream:
+        for part in sorted((ROOT/"kurulum").glob("dex.[0-9][0-9][0-9]")):
+            with part.open("rb") as chunk:
+                shutil.copyfileobj(chunk,stream)
+    with zipfile.ZipFile(previous) as archive:
+        (ROOT/"mobile/Dex.apk").write_bytes(archive.read("Dex.apk"))
+elif "--package" not in sys.argv and "--reuse-apk" not in sys.argv:
     subprocess.run([sys.executable, "mobile/android-direct/build.py"], cwd=ROOT, check=True)
 shutil.copyfile(ROOT/"mobile/Dex.apk", app/"Dex.apk")
 shutil.copyfile(app/"Dex.apk", out/"Dex.apk")
 (app/"core").mkdir(exist_ok=True)
 shutil.copyfile(src/"core/prompt.txt",app/"core/prompt.txt")
+# Include the pinned recognizer in both standalone and split installers.
+# Never pick up user-specific files from models/ or the local voice cache.
+from setup_models import recognition_archive
+speech = app / "_internal" / "speech"
+speech.mkdir(parents=True, exist_ok=True)
+with recognition_archive(ROOT/"build") as voice_files:
+    voice_files.extractall(speech)
+shutil.copyfile(src/"core/VOSK-LICENSE.txt", speech/"VOSK-LICENSE.txt")
 payload = ROOT/"build/payload.zip"
 with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=4) as z:
     for p in [app/"Dex.exe",app/"Dex.apk",app/"core/prompt.txt",*(app/"_internal").rglob("*")]:
@@ -67,6 +96,8 @@ def compile_setup(destination, resource, name):
 
 
 compile_setup(out / "Dex-Setup.exe", payload, "payload")
+if "--ci" in sys.argv:
+    sys.exit(0)
 parts = ROOT / "kurulum"
 parts.mkdir(exist_ok=True)
 manifest = ROOT / "build/hashes.txt"
